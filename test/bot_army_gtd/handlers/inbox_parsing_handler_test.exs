@@ -195,6 +195,56 @@ defmodule BotArmyGtd.Handlers.InboxParsingHandlerTest do
     assert :ok = InboxParsingHandler.handle_parse(message)
   end
 
+  describe "a parse without a title" do
+    # The store the handler writes through records every call, so "no task was
+    # created" is observable rather than implied by a return value of :ok.
+    defmodule CountingStore do
+      def create(payload) do
+        send(self(), {:created, payload})
+        {:ok, Map.put(payload, "id", "should-not-exist")}
+      end
+    end
+
+    defp handle_with(structured_data) do
+      original = Application.get_env(:bot_army_gtd, :task_store)
+      Application.put_env(:bot_army_gtd, :task_store, CountingStore)
+
+      message = %{
+        "event_id" => "parse-event-id",
+        "payload" => %{"structured_data" => structured_data, "inbox_item_id" => "inbox-9"}
+      }
+
+      try do
+        ExUnit.CaptureLog.with_log(fn -> InboxParsingHandler.handle_parse(message) end)
+      after
+        Application.put_env(:bot_army_gtd, :task_store, original)
+      end
+    end
+
+    test "creates nothing when the field is absent" do
+      {result, log} = handle_with(%{"description" => "buy milk"})
+
+      refute_received {:created, _}
+      assert :ok = result
+      assert log =~ "missing_title"
+      refute log =~ "Parsed task created"
+    end
+
+    test "creates nothing when the title is blank" do
+      {_result, log} = handle_with(%{"title" => "   "})
+
+      refute_received {:created, _}
+      assert log =~ "missing_title"
+    end
+
+    test "still creates a task when a title is present" do
+      {_result, log} = handle_with(%{"title" => "Call dentist"})
+
+      assert_received {:created, %{"title" => "Call dentist"}}
+      assert log =~ "Parsed task created"
+    end
+  end
+
   test "rejects suspicious parsed payload from nonode source" do
     message = %{
       "event_id" => "parse-event-id",
