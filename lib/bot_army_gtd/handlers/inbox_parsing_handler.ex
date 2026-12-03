@@ -68,13 +68,23 @@ defmodule BotArmyGtd.Handlers.InboxParsingHandler do
     with :ok <- require_field(payload, "structured_data") do
       # Validate that structured_data is a map
       case payload do
-        %{"structured_data" => data} when is_map(data) -> :ok
+        %{"structured_data" => data} when is_map(data) -> require_title(data)
         _ -> {:error, :structured_data_not_map}
       end
     end
   end
 
   defp validate_parse_payload(_), do: {:error, :invalid_payload}
+
+  # A parser that returns no title has failed, and a failed parse is not a task.
+  # Before this, `structured_data["title"] || "Untitled Task"` named the failure
+  # and stored it: 393 untitled rows appeared between 2026-11-18 and 2026-11-30,
+  # every one of them costing the same triage as a real task. Refuse instead.
+  defp require_title(%{"title" => title}) when is_binary(title) do
+    if String.trim(title) == "", do: {:error, :missing_title}, else: :ok
+  end
+
+  defp require_title(_), do: {:error, :missing_title}
 
   defp require_field(payload, field) do
     case payload do
@@ -130,7 +140,7 @@ defmodule BotArmyGtd.Handlers.InboxParsingHandler do
     %{
       "tenant_id" => tenant_id,
       "user_id" => user_id,
-      "title" => structured_data["title"] || "Untitled Task",
+      "title" => structured_data["title"],
       "description" => structured_data["description"],
       "project_id" => structured_data["project"] || "_inbox",
       "status" => "inbox",
