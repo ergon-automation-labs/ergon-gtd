@@ -117,7 +117,7 @@ defmodule BotArmyGtd.Handlers.GraphHandlerTest do
   describe "parity with the published schema" do
     test "the reply's only refusal is the one the handler utters" do
       path =
-        Path.expand("../../../../../schemas/bot_army_schemas_gtd/schemas", __DIR__)
+        Path.expand("../../../../schemas/bot_army_schemas_gtd/schemas", __DIR__)
         |> Path.join("gtd.graph.series.reply.json")
 
       [_ok, refused] = path |> File.read!() |> Jason.decode!() |> Map.fetch!("oneOf")
