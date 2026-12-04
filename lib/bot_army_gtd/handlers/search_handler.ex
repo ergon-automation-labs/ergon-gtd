@@ -8,6 +8,10 @@ defmodule BotArmyGtd.Handlers.SearchHandler do
   `project_id` (empty desk hygiene for chronicle / daily brief). Omitted or blank
   `query` is normalized to `"*"` (match all) for that case. A plain `"*"` query
   without `no_project` still matches every task textually.
+
+  When `filters["project_id"]` names a project, the query may be omitted too (normalized to
+  `"*"`), so "every task in this project" is one request with no search words. A blank
+  `project_id` is no filter at all.
   """
 
   require Logger
@@ -63,7 +67,7 @@ defmodule BotArmyGtd.Handlers.SearchHandler do
 
   defp validate_search_payload(payload) when is_map(payload) do
     filters = Map.get(payload, "filters", %{})
-    allow_blank_query? = Map.get(filters, "no_project") == true
+    allow_blank_query? = Map.get(filters, "no_project") == true or project_filter?(filters)
     query = Map.get(payload, "query")
 
     cond do
@@ -80,12 +84,20 @@ defmodule BotArmyGtd.Handlers.SearchHandler do
 
   defp validate_search_payload(_), do: {:error, :invalid_payload}
 
+  defp project_filter?(filters) do
+    case Map.get(filters, "project_id") do
+      id when is_binary(id) -> String.trim(id) != ""
+      _ -> false
+    end
+  end
+
   defp blank_query?(q) when q in [nil, ""], do: true
   defp blank_query?(q) when is_binary(q), do: String.trim(q) == ""
   defp blank_query?(_), do: false
 
   defp normalize_search_query(query, filters) do
-    if Map.get(filters, "no_project") == true and blank_query?(query) do
+    if (Map.get(filters, "no_project") == true or project_filter?(filters)) and
+         blank_query?(query) do
       "*"
     else
       query

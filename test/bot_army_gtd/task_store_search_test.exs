@@ -196,4 +196,39 @@ defmodule BotArmyGtd.TaskStoreSearchTest do
     assert total == 1
     assert hd(tasks)["id"] == "b"
   end
+
+  test "project_id filter with wildcard query returns only that project's tasks" do
+    tenant_id = "00000000-0000-0000-0000-000000000001"
+
+    task = fn id, project_id ->
+      %{
+        "id" => id,
+        "tenant_id" => tenant_id,
+        "title" => "Task #{id}",
+        "description" => nil,
+        "status" => "active",
+        "priority" => "normal",
+        "context" => "next",
+        "source" => "claude",
+        "source_metadata" => %{},
+        "project_id" => project_id,
+        "parent_task_id" => nil,
+        "labels" => []
+      }
+    end
+
+    :sys.replace_state(BotArmyGtd.TaskStore, fn _ ->
+      %{
+        "a" => task.("a", "proj-1"),
+        "b" => task.("b", "proj-2"),
+        "c" => task.("c", nil)
+      }
+    end)
+
+    {:ok, {tasks, total}} =
+      BotArmyGtd.TaskStore.search(tenant_id, "*", %{"project_id" => "proj-1"}, %{})
+
+    assert total == 1
+    assert hd(tasks)["id"] == "a"
+  end
 end

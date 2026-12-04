@@ -11,6 +11,10 @@ defmodule BotArmyGtd.Handlers.SearchHandlerTest do
         tenant_id == "test-tenant" && query == "*" && Map.get(filters, "no_project") == true ->
           {:ok, {[%{"id" => "2", "title" => "orphan task"}], 1}}
 
+        tenant_id == "test-tenant" && query == "*" &&
+            Map.get(filters, "project_id") == "proj-1" ->
+          {:ok, {[%{"id" => "3", "title" => "project task", "project_id" => "proj-1"}], 1}}
+
         true ->
           {:error, :search_failed}
       end
@@ -83,6 +87,36 @@ defmodule BotArmyGtd.Handlers.SearchHandlerTest do
 
     assert result["query"] == "*"
     assert hd(result["tasks"])["id"] == "2"
+  end
+
+  test "handle_search with project_id allows omitted query (normalized to *)" do
+    message = %{
+      "event_id" => "event-789",
+      "event" => "gtd.task.search",
+      "payload" => %{
+        "filters" => %{"project_id" => "proj-1"}
+      },
+      "tenant_id" => "test-tenant",
+      "user_id" => "user-123"
+    }
+
+    {:ok, result} = BotArmyGtd.Handlers.SearchHandler.handle_search(message)
+
+    assert result["query"] == "*"
+    assert hd(result["tasks"])["project_id"] == "proj-1"
+  end
+
+  test "a blank project_id does not count as a project filter" do
+    message = %{
+      "event_id" => "event-790",
+      "event" => "gtd.task.search",
+      "payload" => %{"filters" => %{"project_id" => "  "}},
+      "tenant_id" => "test-tenant",
+      "user_id" => "user-123"
+    }
+
+    assert {:error, {:missing_field, "query"}} =
+             BotArmyGtd.Handlers.SearchHandler.handle_search(message)
   end
 
   test "handle_search with invalid payload" do
