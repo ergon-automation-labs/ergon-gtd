@@ -20,8 +20,8 @@ defmodule BotArmyGtd.Health do
   door is opened from the applied role, then kept truthful by callbacks.
 
   The subjects door (`bot.gtd.subjects`) is set in the same place, from
-  `Consumer.advertised_subjects/1`, so a standby advertises the empty list it serves rather
-  than the leader's hundred subjects.
+  `advertised_subjects/1`, so a standby advertises the empty list it serves rather than the
+  leader's whole list.
   """
 
   use GenServer
@@ -53,8 +53,8 @@ defmodule BotArmyGtd.Health do
   What `bot.gtd.subjects` answers for a role: the subjects this node actually serves.
 
   `Consumer.served_subjects/1` returns bare subject strings, which is what subscribe and
-  unsubscribe need. The door advertises `%{subject:, type:}` — no descriptions, because a
-  hundred invented one-liners is documentation nobody maintains and the subject name
+  unsubscribe need. The door advertises `%{subject:, type:}` — no descriptions, because one
+  invented one-liner per subject is documentation nobody maintains and the subject name
   already says what it does. A standby advertises the empty list it serves.
   """
   def advertised_subjects(is_leader?) do
