@@ -293,10 +293,7 @@ defmodule BotArmyGtd.Handlers.CoachChatHandlerTest do
   end
 
   defp gtd_schema(name) do
-    Path.expand("../../../../schemas/bot_army_schemas_gtd/schemas", __DIR__)
-    |> Path.join(name)
-    |> File.read!()
-    |> Jason.decode!()
+    name |> BotArmyGtd.TestSchema.path() |> File.read!() |> Jason.decode!()
   end
 
   defp request do
