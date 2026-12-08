@@ -755,12 +755,14 @@ defmodule BotArmyGtd.Handlers.TaskHandler do
     task_id = task["id"]
     source_metadata = clear_active_until(task["source_metadata"])
 
-    _ = BotArmyGtd.TaskNoteStore.append(task_id, tenant_id, %{
-      "body" => "[PUSHED_TO_BACKLOG #{DateTime.utc_now() |> DateTime.to_iso8601()}] active_until expired; moved to inbox for re-prioritization.",
-      "kind" => "backlog_push",
-      "source" => "bot_army_gtd",
-      "actor" => "gtd_bot"
-    })
+    _ =
+      BotArmyGtd.TaskNoteStore.append(task_id, tenant_id, %{
+        "body" =>
+          "[PUSHED_TO_BACKLOG #{DateTime.utc_now() |> DateTime.to_iso8601()}] active_until expired; moved to inbox for re-prioritization.",
+        "kind" => "backlog_push",
+        "source" => "bot_army_gtd",
+        "actor" => "gtd_bot"
+      })
 
     update_payload = %{
       "status" => "inbox",
@@ -855,12 +857,14 @@ defmodule BotArmyGtd.Handlers.TaskHandler do
       |> merge_source_metadata(Map.get(payload, "source_metadata"))
       |> clear_active_until()
 
-    _ = BotArmyGtd.TaskNoteStore.append(Map.get(task, "id"), Map.get(task, "tenant_id"), %{
-      "body" => "[PUSHED_TO_BACKLOG #{DateTime.utc_now() |> DateTime.to_iso8601()}] active_until expired; moved to inbox for re-prioritization.",
-      "kind" => "backlog_push",
-      "source" => "bot_army_gtd",
-      "actor" => "gtd_bot"
-    })
+    _ =
+      BotArmyGtd.TaskNoteStore.append(Map.get(task, "id"), Map.get(task, "tenant_id"), %{
+        "body" =>
+          "[PUSHED_TO_BACKLOG #{DateTime.utc_now() |> DateTime.to_iso8601()}] active_until expired; moved to inbox for re-prioritization.",
+        "kind" => "backlog_push",
+        "source" => "bot_army_gtd",
+        "actor" => "gtd_bot"
+      })
 
     payload
     |> Map.put("status", "inbox")
@@ -900,19 +904,6 @@ defmodule BotArmyGtd.Handlers.TaskHandler do
       false -> :none
       nil -> :none
       _ -> {:error, :invalid_active_until}
-    end
-  end
-
-  defp append_backlog_note(description) do
-    timestamp = DateTime.utc_now() |> DateTime.to_iso8601()
-
-    note =
-      "[PUSHED_TO_BACKLOG #{timestamp}] active_until expired; moved to inbox for re-prioritization."
-
-    if String.contains?(description, "active_until expired; moved to inbox") do
-      description
-    else
-      (description <> "\n\n" <> note) |> String.trim()
     end
   end
 
