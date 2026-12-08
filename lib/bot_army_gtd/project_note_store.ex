@@ -26,17 +26,31 @@ defmodule BotArmyGtd.ProjectNoteStore do
       {:error, error}
   end
 
+  @doc """
+  The notes on one project, newest first.
+
+  `Repo.all` raises when the database circuit breaker is open (that is the runtime's
+  contract for reads), and a raise here would take down the consumer that asked. So the
+  failure is a value: `{:error, reason}`.
+  """
   def list(project_id, tenant_id, opts \\ []) do
     limit = Keyword.get(opts, :limit, 50)
 
     notes =
       from(n in ProjectNote,
         where: n.project_id == ^project_id and n.tenant_id == ^tenant_id,
-        order_by: [desc: n.inserted_at],
+        order_by: [desc: n.inserted_at, desc: n.id],
         limit: ^limit
       )
       |> Repo.all()
 
     {:ok, notes}
+  rescue
+    error ->
+      Logger.warning(
+        "ProjectNote list(#{inspect(project_id)}) failed: #{Exception.message(error)}"
+      )
+
+      {:error, :database_unavailable}
   end
 end

@@ -23,6 +23,10 @@ defmodule BotArmyGtd.NATS.ConsumerLeaderContractTest do
           "gtd.task.update",
           "gtd.task.get",
           "gtd.task.list",
+          "gtd.task.note.add",
+          "gtd.task.note.list",
+          "gtd.project.note.add",
+          "gtd.project.note.list",
           "gtd.task.complete",
           "gtd.project.list",
           "gtd.health",
@@ -32,7 +36,7 @@ defmodule BotArmyGtd.NATS.ConsumerLeaderContractTest do
       assert subject in subjects, "#{subject} must be served by the leader"
     end
 
-    assert length(subjects) == 50
+    assert length(subjects) == 54
   end
 
   test "promotion subscribes to what is served but not already held" do
@@ -43,7 +47,7 @@ defmodule BotArmyGtd.NATS.ConsumerLeaderContractTest do
 
     refute "gtd.task.update" in to_add
     assert "gtd.task.get" in to_add
-    assert length(to_add) == 49
+    assert length(to_add) == 53
   end
 
   test "a standby subscribes to nothing, so promotion only ever adds" do

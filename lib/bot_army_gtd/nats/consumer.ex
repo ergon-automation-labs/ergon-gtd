@@ -45,6 +45,7 @@ defmodule BotArmyGtd.NATS.Consumer do
     InboxParsingHandler,
     LogEnrichmentHandler,
     LogEntryHandler,
+    NoteHandler,
     PlanHandler,
     ProjectHandler,
     SubtaskHandler,
@@ -67,6 +68,26 @@ defmodule BotArmyGtd.NATS.Consumer do
     %{subject: "gtd.task.update", type: :request_reply, description: "Update a task"},
     %{subject: "gtd.task.list", type: :request_reply, description: "List tasks"},
     %{subject: "gtd.task.get", type: :request_reply, description: "Get single task by id"},
+    %{
+      subject: "gtd.task.note.add",
+      type: :request_reply,
+      description: "Append a dated note to a task without rewriting its description"
+    },
+    %{
+      subject: "gtd.task.note.list",
+      type: :request_reply,
+      description: "The notes on a task, newest first"
+    },
+    %{
+      subject: "gtd.project.note.add",
+      type: :request_reply,
+      description: "Append a dated note to a project without rewriting its description"
+    },
+    %{
+      subject: "gtd.project.note.list",
+      type: :request_reply,
+      description: "The notes on a project, newest first"
+    },
     %{subject: "gtd.task.search", type: :request_reply, description: "Search tasks"},
     %{subject: "gtd.task.complete", type: :request_reply, description: "Complete a task"},
     %{
@@ -311,6 +332,10 @@ defmodule BotArmyGtd.NATS.Consumer do
     "events.llm.job.completed",
     "gtd.task.list",
     "gtd.task.get",
+    "gtd.task.note.add",
+    "gtd.task.note.list",
+    "gtd.project.note.add",
+    "gtd.project.note.list",
     "gtd.task.search",
     "gtd.task.checkout",
     "gtd.task.checkin",
@@ -1244,6 +1269,79 @@ defmodule BotArmyGtd.NATS.Consumer do
     )
 
     {:noreply, state}
+  end
+
+  # Notes are appended beside an update, never by rewriting the description: four doors, two
+  # subjects, one handler. `tenant_id` is filled from the configured default when a caller
+  # leaves it out, so the panel and the bridge can ask with only an id.
+  @impl true
+  def handle_info(
+        {:msg, %{topic: "gtd.task.note.add", reply_to: reply_to} = msg},
+        state
+      )
+      when is_binary(reply_to) and reply_to != "" do
+    reply_to_note(state.conn, msg, "gtd.task.note.add", fn params ->
+      NoteHandler.add(:task, with_default_tenant(params))
+    end)
+
+    {:noreply, state}
+  end
+
+  @impl true
+  def handle_info(
+        {:msg, %{topic: "gtd.task.note.list", reply_to: reply_to} = msg},
+        state
+      )
+      when is_binary(reply_to) and reply_to != "" do
+    reply_to_note(state.conn, msg, "gtd.task.note.list", fn params ->
+      NoteHandler.list(:task, with_default_tenant(params))
+    end)
+
+    {:noreply, state}
+  end
+
+  @impl true
+  def handle_info(
+        {:msg, %{topic: "gtd.project.note.add", reply_to: reply_to} = msg},
+        state
+      )
+      when is_binary(reply_to) and reply_to != "" do
+    reply_to_note(state.conn, msg, "gtd.project.note.add", fn params ->
+      NoteHandler.add(:project, with_default_tenant(params))
+    end)
+
+    {:noreply, state}
+  end
+
+  @impl true
+  def handle_info(
+        {:msg, %{topic: "gtd.project.note.list", reply_to: reply_to} = msg},
+        state
+      )
+      when is_binary(reply_to) and reply_to != "" do
+    reply_to_note(state.conn, msg, "gtd.project.note.list", fn params ->
+      NoteHandler.list(:project, with_default_tenant(params))
+    end)
+
+    {:noreply, state}
+  end
+
+  # The reply shape for a note door: the handler's `{:ok, data} | {:error, message, code}`
+  # maps onto `Reply.ok/1` and `Reply.error/2` — one place, so the four doors cannot drift.
+  defp reply_to_note(conn, msg, subject, fun) do
+    Tracing.with_consumer_span(subject, Map.get(msg, :headers, []), fn ->
+      response =
+        case fun.(decode_body(msg.body)) do
+          {:ok, data} -> Reply.ok(data)
+          {:error, message, code} -> Reply.error(message, code)
+        end
+
+      reply_traced(conn, msg.reply_to, response)
+    end)
+  end
+
+  defp with_default_tenant(params) do
+    Map.put(params, "tenant_id", extract_tenant_id(params))
   end
 
   @impl true
