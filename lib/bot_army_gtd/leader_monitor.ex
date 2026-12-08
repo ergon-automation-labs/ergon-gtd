@@ -28,9 +28,15 @@ defmodule BotArmyGtd.LeaderMonitor do
   Tells the NATS consumer, which subscribes only while this node holds the
   leader lease — a standby must not answer GTD requests it cannot serve (its
   database is not the leader's). See `docs/LEADER_ELECTION.md`.
+
+  Tells the health door the same thing. The consumer's subject list and
+  `bot.gtd.health` are two separate subscriptions, so gating only the first left a standby
+  answering `healthy` from the database it never reads and every probe collecting two
+  replies (2026-12-08).
   """
   def role_changed(role) do
     Logger.warning("[LeaderMonitor] GTD role changed to #{role}")
     BotArmyGtd.NATS.Consumer.role_changed(role)
+    BotArmyGtd.Health.role_changed(role)
   end
 end
