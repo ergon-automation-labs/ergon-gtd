@@ -147,7 +147,11 @@ defmodule BotArmyGtd.WorkPulse do
     "#{year}-W#{String.pad_leading(to_string(week), 2, "0")}"
   end
 
-  defp weekly_counts(tenant, field, from_week) do
+  @doc false
+  # Exposed so `work_pulse_query_test.exs` can turn it into SQL without a database. Both queries
+  # here are built at runtime from a field name and a status list, and one of them shipped broken
+  # because the pure tests never asked Ecto to compile it.
+  def weekly_query(tenant, field, from_week) do
     from_dt = NaiveDateTime.new!(from_week, ~T[00:00:00])
 
     from(t in Task,
@@ -156,6 +160,11 @@ defmodule BotArmyGtd.WorkPulse do
       group_by: [t.project_id, fragment("date_trunc('week', ?)", field(t, ^field))],
       select: {t.project_id, fragment("date_trunc('week', ?)", field(t, ^field)), count(t.id)}
     )
+  end
+
+  defp weekly_counts(tenant, field, from_week) do
+    tenant
+    |> weekly_query(field, from_week)
     |> Repo.all()
     |> Enum.reduce(%{}, fn {project_id, week, count}, acc ->
       key = to_string(project_id || "")
@@ -163,21 +172,28 @@ defmodule BotArmyGtd.WorkPulse do
     end)
   end
 
-  defp project_aggregates(tenant) do
-    open_filter = dynamic([t], t.status not in ^@closed)
-
+  @doc false
+  def aggregate_query(tenant) do
+    # `filter/2` on the aggregate, not `fragment("CASE WHEN ? ...", ^a_dynamic)`: a `dynamic`
+    # spliced into a fragment argument is not a valid query, and this one only showed up when the
+    # door was asked over the wire — the pure `build/3` tests never reached the database.
     from(t in Task,
       where: t.tenant_id == ^tenant,
       group_by: t.project_id,
       select: %{
         project_id: t.project_id,
-        open: count(fragment("CASE WHEN ? THEN 1 END", ^open_filter)),
+        open: filter(count(t.id), t.status not in ^@closed),
         created: count(t.id),
         completed: count(t.completed_at),
-        oldest_open: min(fragment("CASE WHEN ? THEN ? END", ^open_filter, t.inserted_at)),
+        oldest_open: filter(min(t.inserted_at), t.status not in ^@closed),
         last_touch: max(t.updated_at)
       }
     )
+  end
+
+  defp project_aggregates(tenant) do
+    tenant
+    |> aggregate_query()
     |> Repo.all()
     |> Map.new(fn row -> {to_string(row.project_id || ""), row} end)
   end
