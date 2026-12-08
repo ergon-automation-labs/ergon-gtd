@@ -312,7 +312,8 @@ defmodule BotArmyGtd.Handlers.TaskHandler do
   @doc """
   Handle task delete event.
 
-  Marks a task as deleted and publishes a task.state.updated event.
+  Consults the Sovereign Intelligence to verify if deletion is strategically sound
+  before marking the task as deleted.
   """
   def handle_delete(message) do
     event_id = message["event_id"]
@@ -323,26 +324,58 @@ defmodule BotArmyGtd.Handlers.TaskHandler do
       :ok ->
         task_id = payload["task_id"]
 
-        case scoped_update(tenant_id, task_id, %{"status" => "deleted"}) do
-          {:ok, task} ->
-            Logger.info("Task deleted: task_id=#{task_id}, event_id=#{event_id}")
+        # Strategic Gate: Verify intent via the Intelligence Bridge
+        case verify_deletion_intent(message, payload, tenant_id, user_id) do
+          {:ok, _verified} ->
+            case scoped_update(tenant_id, task_id, %{"status" => "deleted"}) do
+              {:ok, task} ->
+                Logger.info("Task deleted: task_id=#{task_id}, event_id=#{event_id}")
 
-            publish_event(
-              "gtd.task.state.updated",
-              payload,
-              task,
+                publish_event(
+                  "gtd.task.state.updated",
+                  payload,
+                  task,
+                  event_id,
+                  message,
+                  tenant_id,
+                  user_id
+                )
+
+                :ok
+
+              {:error, reason} ->
+                Logger.error("Failed to delete task #{task_id}: #{inspect(reason)}")
+                publish_error(event_id, reason, "Failed to delete task", tenant_id, user_id)
+                {:error, reason}
+            end
+
+          {:error, %{code: "rejected", reasoning: reasoning}} ->
+            Logger.warning(
+              "Strategic rejection for task delete: task_id=#{task_id}, reason=#{reasoning}"
+            )
+
+            publish_error(
               event_id,
-              message,
+              :strategic_rejection,
+              "Deletion rejected by Sovereign Intelligence: #{reasoning}",
               tenant_id,
               user_id
             )
 
-            :ok
+            {:error, :strategic_rejection}
 
           {:error, reason} ->
-            Logger.error("Failed to delete task #{task_id}: #{inspect(reason)}")
-            publish_error(event_id, reason, "Failed to delete task", tenant_id, user_id)
-            {:error, reason}
+            Logger.warning("Intelligence verification failed for task delete: #{inspect(reason)}")
+            # Fail-closed on intelligence failure for deletions
+            publish_error(
+              event_id,
+              reason,
+              "Failed to verify strategic intent for deletion",
+              tenant_id,
+              user_id
+            )
+
+            {:error, :verification_failed}
         end
 
       {:error, reason} ->
@@ -403,6 +436,46 @@ defmodule BotArmyGtd.Handlers.TaskHandler do
   end
 
   # Private functions
+
+  defp verify_deletion_intent(message, payload, tenant_id, user_id) do
+    task_id = payload["task_id"]
+    # Fetch current task state to provide context to the Decision Model
+    task =
+      case task_store().get(tenant_id, task_id) do
+        {:ok, t} -> t
+        _ -> %{"title" => "unknown"}
+      end
+
+    verify_payload = %{
+      "action" => "gtd.task.delete",
+      "payload" => payload,
+      "context" => %{
+        "task" => task,
+        "tenant_id" => tenant_id,
+        "user_id" => user_id
+      },
+      "session_id" => Map.get(message, "session_id", "non-task-probe")
+    }
+
+    case Publisher.request("bridge.nexus.intelligence.verify", verify_payload, timeout_ms: 10_000) do
+      {:ok, %{"ok" => true, "data" => %{"verified" => true}}} ->
+        :ok
+
+      {:ok, %{"ok" => true, "data" => data}} when is_map(data) ->
+        {:error,
+         %{
+           code: Map.get(data, "code", "rejected"),
+           reasoning:
+             Map.get(data, "reasoning", "The Sovereign Intelligence rejected this deletion.")
+         }}
+
+      {:error, reason} ->
+        {:error, reason}
+
+      _ ->
+        {:error, :unexpected_response}
+    end
+  end
 
   defp handle_task_failure_by_plan(task, task_id, failure_reason, tenant_id, user_id) do
     plan_id = task["plan_id"]
@@ -680,12 +753,17 @@ defmodule BotArmyGtd.Handlers.TaskHandler do
 
   defp expire_task(task, tenant_id, user_id) do
     task_id = task["id"]
-    description = append_backlog_note(task["description"] || "")
     source_metadata = clear_active_until(task["source_metadata"])
+
+    _ = BotArmyGtd.TaskNoteStore.append(task_id, tenant_id, %{
+      "body" => "[PUSHED_TO_BACKLOG #{DateTime.utc_now() |> DateTime.to_iso8601()}] active_until expired; moved to inbox for re-prioritization.",
+      "kind" => "backlog_push",
+      "source" => "bot_army_gtd",
+      "actor" => "gtd_bot"
+    })
 
     update_payload = %{
       "status" => "inbox",
-      "description" => description,
       "source_metadata" => source_metadata
     }
 
@@ -777,14 +855,15 @@ defmodule BotArmyGtd.Handlers.TaskHandler do
       |> merge_source_metadata(Map.get(payload, "source_metadata"))
       |> clear_active_until()
 
-    description =
-      payload
-      |> Map.get("description", task["description"] || "")
-      |> append_backlog_note()
+    _ = BotArmyGtd.TaskNoteStore.append(Map.get(task, "id"), Map.get(task, "tenant_id"), %{
+      "body" => "[PUSHED_TO_BACKLOG #{DateTime.utc_now() |> DateTime.to_iso8601()}] active_until expired; moved to inbox for re-prioritization.",
+      "kind" => "backlog_push",
+      "source" => "bot_army_gtd",
+      "actor" => "gtd_bot"
+    })
 
     payload
     |> Map.put("status", "inbox")
-    |> Map.put("description", description)
     |> Map.put("source_metadata", source_metadata)
   end
 
