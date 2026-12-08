@@ -9,6 +9,11 @@ defmodule BotArmyGtd.Schemas.Task do
   @primary_key {:id, Ecto.UUID, autogenerate: true}
   @foreign_key_type Ecto.UUID
 
+  # The statuses that mean "not finished". A row that moves back into one of these is a
+  # reopened task, and it may not keep the day it was finished — see
+  # `clear_completed_at_when_open/1`.
+  @open_statuses ~w(inbox next_action active claimed waiting_for someday_maybe reference)
+
   schema "tasks" do
     field(:title, :string)
     field(:description, :string)
@@ -92,5 +97,23 @@ defmodule BotArmyGtd.Schemas.Task do
       "archived"
     ])
     |> validate_inclusion(:priority, ["low", "normal", "high", "urgent"])
+    |> clear_completed_at_when_open()
+  end
+
+  # `completed_at` is the day she finished it, and readers count closures by that date
+  # rather than by status (`BotArmyGtd.GraphSource`), so a reopened task that kept it would
+  # still be counted as finished on every graph. One rule, in the one place every write
+  # goes through, so an undo — from the bridge, her panel, or a bot — cannot leave the two
+  # facts disagreeing.
+  #
+  # The rule is "clear on an open status", not "set only when completed": archiving a
+  # finished task keeps the day it was finished, which is a fact worth keeping.
+  defp clear_completed_at_when_open(changeset) do
+    if get_field(changeset, :status) in @open_statuses and
+         get_field(changeset, :completed_at) != nil do
+      put_change(changeset, :completed_at, nil)
+    else
+      changeset
+    end
   end
 end
