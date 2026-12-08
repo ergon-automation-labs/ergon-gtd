@@ -86,8 +86,12 @@ defmodule BotArmyGtd.WorkPulse do
     {_from, monday} = window(now, weeks)
     buckets = 0..(weeks - 1)//1 |> Enum.map(&week_of(&1, monday)) |> Enum.reverse()
     aggregates = data[:aggregates] || %{}
-    weeks_created = data[:created] || %{}
-    weeks_completed = data[:completed] || %{}
+    # `date_trunc('week', ...)` comes back from Postgres as a timestamp, and the buckets are
+    # %Date{}s. Comparing the two silently counts nothing: the first live answer had every
+    # project's arrivals at 0 while the totals said 41 completions. The keys are dates here,
+    # whatever the caller hands over.
+    weeks_created = normalize_week_keys(data[:created])
+    weeks_completed = normalize_week_keys(data[:completed])
     projects = data[:projects] || []
     names = Map.new(projects, &{to_string(&1.id), &1.name})
     statuses = Map.new(projects, &{to_string(&1.id), &1.status})
@@ -104,6 +108,8 @@ defmodule BotArmyGtd.WorkPulse do
       end)
       |> Enum.sort_by(&{-(&1["created"] || 0), &1["name"]})
 
+    unassigned_block = unassigned(aggregates, weeks_created, weeks_completed, buckets)
+
     %{
       "window" => %{
         # NOT Enum.min(buckets): a %Date{} compares by :day before :month, so the minimum of a
@@ -113,11 +119,13 @@ defmodule BotArmyGtd.WorkPulse do
         "weeks" => weeks
       },
       "projects" => rows,
-      "unassigned" => unassigned(aggregates, weeks_created, weeks_completed, buckets),
+      "unassigned" => unassigned_block,
+      # One sum, from the two things the page can draw: the project rows and the unassigned block.
+      # Two ways of counting the same completions disagreed the first time this ran.
       "totals" => %{
         "projects" => length(projects),
-        "open" => sum(rows, "open") + unassigned_open(aggregates),
-        "completed_in_window" => sum(rows, "completed") + unassigned_completed(weeks_completed)
+        "open" => sum(rows, "open") + unassigned_block["open"],
+        "completed_in_window" => sum(rows, "completed") + unassigned_block["completed"]
       },
       "note" => note(weeks)
     }
@@ -168,7 +176,7 @@ defmodule BotArmyGtd.WorkPulse do
     |> Repo.all()
     |> Enum.reduce(%{}, fn {project_id, week, count}, acc ->
       key = to_string(project_id || "")
-      Map.update(acc, key, %{week => count}, &Map.put(&1, week, count))
+      Map.update(acc, key, %{to_date(week) => count}, &Map.put(&1, to_date(week), count))
     end)
   end
 
@@ -268,16 +276,21 @@ defmodule BotArmyGtd.WorkPulse do
   defp count_in_buckets(counts, buckets),
     do: Enum.reduce(buckets, 0, &(Map.get(counts, &1, 0) + &2))
 
-  defp unassigned_open(aggregates) do
-    case Map.get(aggregates, "") do
-      %{open: n} when is_integer(n) -> n
-      _ -> 0
-    end
-  end
+  # %{project_id => %{week => count}}: the week keys are the ones that need to be dates.
+  defp normalize_week_keys(by_project) when is_map(by_project),
+    do: Map.new(by_project, fn {project_id, weeks} -> {project_id, normalize_weeks(weeks)} end)
 
-  defp unassigned_completed(weeks_completed) do
-    weeks_completed |> Map.get("", %{}) |> Map.values() |> Enum.sum()
-  end
+  defp normalize_week_keys(_), do: %{}
+
+  defp normalize_weeks(weeks) when is_map(weeks),
+    do: Map.new(weeks, fn {week, count} -> {to_date(week), count} end)
+
+  defp normalize_weeks(_), do: %{}
+
+  defp to_date(%Date{} = date), do: date
+  defp to_date(%NaiveDateTime{} = dt), do: NaiveDateTime.to_date(dt)
+  defp to_date(%DateTime{} = dt), do: DateTime.to_date(dt)
+  defp to_date(_), do: nil
 
   defp sum(rows, key), do: Enum.reduce(rows, 0, &((&1[key] || 0) + &2))
 

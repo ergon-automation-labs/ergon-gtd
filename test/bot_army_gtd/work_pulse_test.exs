@@ -13,6 +13,13 @@ defmodule BotArmyGtd.WorkPulseTest do
     Date.add(~D[2026-12-07], -7 * offset)
   end
 
+  # What `date_trunc('week', ...)` answers: midnight on the Monday, as a timestamp.
+  defp stamps(weeks) do
+    Map.new(weeks, fn {%Date{} = monday, count} ->
+      {NaiveDateTime.new!(monday, ~T[00:00:00]), count}
+    end)
+  end
+
   defp data do
     %{
       aggregates: %{
@@ -107,6 +114,34 @@ defmodule BotArmyGtd.WorkPulseTest do
     assert pulse["totals"]["open"] == 11
     assert pulse["totals"]["completed_in_window"] == 6
     assert pulse["totals"]["projects"] == 2
+  end
+
+  test "the timestamps Postgres sends count the same as dates" do
+    # `date_trunc('week', ...)` answers a timestamp, and the buckets are %Date{}s. The first live
+    # answer counted nothing in any window because of that: every project showed 0 arrivals while
+    # the total said 41 completions. Comparing the two payloads is the invariant that matters —
+    # the number does not depend on which of the two the database happens to hand over.
+    with_timestamps = %{
+      created: Map.new(data().created, fn {id, weeks} -> {id, stamps(weeks)} end),
+      completed: Map.new(data().completed, fn {id, weeks} -> {id, stamps(weeks)} end)
+    }
+
+    from_dates = WorkPulse.build(data(), @weeks, @now)
+    from_timestamps = WorkPulse.build(Map.merge(data(), with_timestamps), @weeks, @now)
+
+    assert from_timestamps == from_dates
+    assert Enum.sum(Enum.map(from_timestamps["projects"], & &1["created"])) > 0
+  end
+
+  test "the totals are the rows and the unassigned block, counted once" do
+    pulse = WorkPulse.build(data(), @weeks, @now)
+
+    assert pulse["totals"]["open"] ==
+             Enum.sum(Enum.map(pulse["projects"], & &1["open"])) + pulse["unassigned"]["open"]
+
+    assert pulse["totals"]["completed_in_window"] ==
+             Enum.sum(Enum.map(pulse["projects"], & &1["completed"])) +
+               pulse["unassigned"]["completed"]
   end
 
   test "the note says what the door cannot see" do
