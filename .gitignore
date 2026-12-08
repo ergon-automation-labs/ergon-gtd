@@ -28,3 +28,9 @@ _build_cursor_test/
 
 # Local build-state marker written by `make publish-release` — not authored content
 .release-published
+
+.version_for_pre_push
+
+.compile-hash
+
+__pycache__/
