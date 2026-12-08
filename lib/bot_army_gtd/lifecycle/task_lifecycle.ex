@@ -233,9 +233,14 @@ defmodule BotArmyGtd.TaskLifecycle do
 
   defp expire_task(task, tenant_id, user_id) do
     task_id = task["id"]
-    description = append_backlog_note(task["description"] || "")
     source_metadata = clear_active_until(task["source_metadata"])
-    update_payload = %{"status" => "inbox", "description" => description, "source_metadata" => source_metadata}
+    _ = BotArmyGtd.TaskNoteStore.append(task_id, tenant_id, %{
+      "body" => "[PUSHED_TO_BACKLOG #{DateTime.utc_now() |> DateTime.to_iso8601()}] active_until expired; moved to inbox for re-prioritization.",
+      "kind" => "backlog_push",
+      "source" => "bot_army_gtd",
+      "actor" => "gtd_bot"
+    })
+    update_payload = %{"status" => "inbox", "source_metadata" => source_metadata}
 
     case TaskStore.update(tenant_id, task_id, update_payload) do
       {:ok, updated_task} ->
@@ -290,8 +295,13 @@ defmodule BotArmyGtd.TaskLifecycle do
 
   defp demote_payload_to_inbox(payload, task) do
     source_metadata = task |> Map.get("source_metadata") |> merge_source_metadata(Map.get(payload, "source_metadata")) |> clear_active_until()
-    description = payload |> Map.get("description", task["description"] || "") |> append_backlog_note()
-    payload |> Map.put("status", "inbox") |> Map.put("description", description) |> Map.put("source_metadata", source_metadata)
+    _ = BotArmyGtd.TaskNoteStore.append(task["id"], task["tenant_id"], %{
+      "body" => "[PUSHED_TO_BACKLOG #{DateTime.utc_now() |> DateTime.to_iso8601()}] active_until expired; moved to inbox for re-prioritization.",
+      "kind" => "backlog_push",
+      "source" => "bot_army_gtd",
+      "actor" => "gtd_bot"
+    })
+    payload |> Map.put("status", "inbox") |> Map.put("source_metadata", source_metadata)
   end
 
   defp merge_source_metadata(existing, incoming) do

@@ -196,7 +196,7 @@ defmodule BotArmyGtd.Handlers.TaskHandlerTest do
       assert :ok = BotArmyGtd.Handlers.TaskHandler.handle_update(update_msg)
     end
 
-    test "demotes expired active task to inbox with backlog note" do
+    test "demotes expired active task to inbox, leaving the description alone" do
       task_id = "expired-task-id"
 
       expired =
@@ -209,10 +209,14 @@ defmodule BotArmyGtd.Handlers.TaskHandlerTest do
         "title" => "Old active task"
       }
 
-      expect(BotArmyGtd.TaskStoreMock, :get, fn _tenant_id, ^task_id ->
+      # `TaskStore.get` only returns a task whose `tenant_id` matches the one asked for
+      # (task_store.ex:512), so a task map always carries it. The backlog note is written
+      # from this field, and a map without it used to raise inside the note store.
+      expect(BotArmyGtd.TaskStoreMock, :get, fn tenant_id, ^task_id ->
         {:ok,
          %{
            "id" => task_id,
+           "tenant_id" => tenant_id,
            "status" => "active",
            "description" => "existing desc",
            "source_metadata" => %{"active_until" => expired}
@@ -221,7 +225,10 @@ defmodule BotArmyGtd.Handlers.TaskHandlerTest do
 
       expect(BotArmyGtd.TaskStoreMock, :update, fn ^task_id, update_payload ->
         assert update_payload["status"] == "inbox"
-        assert String.contains?(update_payload["description"], "PUSHED_TO_BACKLOG")
+        # The backlog line is a note now, not a paragraph appended to the description:
+        # "the description is byte-identical before and after" is the acceptance check the
+        # notes work exists to satisfy.
+        refute Map.has_key?(update_payload, "description")
         assert update_payload["source_metadata"]["active_until"] == nil
         {:ok, %{"id" => task_id, "status" => "inbox"}}
       end)
