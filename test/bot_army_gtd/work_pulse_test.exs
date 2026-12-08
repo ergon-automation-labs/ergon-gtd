@@ -144,6 +144,20 @@ defmodule BotArmyGtd.WorkPulseTest do
                pulse["unassigned"]["completed"]
   end
 
+  test "the totals count the arrivals in the window, unassigned included" do
+    pulse = WorkPulse.build(data(), @weeks, @now)
+
+    # The page prints this as one line above the table, so it has to be the fleet's number and
+    # not the sum of the rows it happens to draw.
+    assert pulse["totals"]["created_in_window"] ==
+             Enum.sum(Enum.map(pulse["projects"], & &1["created"])) +
+               pulse["unassigned"]["created"]
+
+    # 10 in the project rows, 1 unassigned: a number above zero, so the sum above is not two
+    # zeroes agreeing with each other.
+    assert pulse["totals"]["created_in_window"] == 11
+  end
+
   test "the note says what the door cannot see" do
     note = WorkPulse.build(data(), @weeks, @now)["note"]
 
