@@ -33,7 +33,10 @@ defmodule BotArmyGtd.WorkPulse do
           }
         ],
         "unassigned" => %{"open" => 5, "created" => 11, "completed" => 2},
-        "totals" => %{"projects" => 57, "open" => 443, "completed_in_window" => 61},
+        "totals" => %{
+          "projects" => 57, "open" => 443,
+          "created_in_window" => 611, "completed_in_window" => 61
+        },
         "note" => "…"
       }
   """
@@ -125,6 +128,7 @@ defmodule BotArmyGtd.WorkPulse do
       "totals" => %{
         "projects" => length(projects),
         "open" => sum(rows, "open") + unassigned_block["open"],
+        "created_in_window" => sum(rows, "created") + unassigned_block["created"],
         "completed_in_window" => sum(rows, "completed") + unassigned_block["completed"]
       },
       "note" => note(weeks)
