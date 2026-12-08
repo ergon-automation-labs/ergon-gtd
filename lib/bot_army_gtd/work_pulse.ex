@@ -8,10 +8,10 @@ defmodule BotArmyGtd.WorkPulse do
   The first two are *history*; the third is only the **latest** write, so a task edited in
   November and again in December has one date and no record of the November touch.
 
-  There is no per-task event table: `task_checkouts` holds 19 rows against 2,018 tasks and is
-  used for agent coordination, not as a log; `task_notes` is specified
-  (`priv/repo/migrations/20261202000001_create_task_and_project_notes.exs`) but does not exist
-  in the production database yet; `log_entries` exists and is empty. So this door reports
+  There is no per-task event table: `task_checkouts` holds a few dozen rows against 2,027 tasks
+  and is used for agent coordination, not as a log; `task_notes` exists as of 0.9.11 and holds
+  the notes written since, which is not a record of the work before it; `log_entries` exists and
+  is empty. So this door reports
   **arrivals per week and completions per week** — both real — and a project's **last touch as
   a single date**, never as a weekly series. A caller that draws a weekly touch curve would be
   drawing an interpolation.
@@ -163,10 +163,12 @@ defmodule BotArmyGtd.WorkPulse do
     from_dt = NaiveDateTime.new!(from_week, ~T[00:00:00])
 
     from(t in Task,
+      left_join: p in Project,
+      on: p.tenant_id == t.tenant_id and fragment("?::text", p.id) == t.project_id,
       where:
         t.tenant_id == ^tenant and not is_nil(field(t, ^field)) and field(t, ^field) >= ^from_dt,
-      group_by: [t.project_id, fragment("date_trunc('week', ?)", field(t, ^field))],
-      select: {t.project_id, fragment("date_trunc('week', ?)", field(t, ^field)), count(t.id)}
+      group_by: [p.id, fragment("date_trunc('week', ?)", field(t, ^field))],
+      select: {p.id, fragment("date_trunc('week', ?)", field(t, ^field)), count(t.id)}
     )
   end
 
@@ -185,11 +187,18 @@ defmodule BotArmyGtd.WorkPulse do
     # `filter/2` on the aggregate, not `fragment("CASE WHEN ? ...", ^a_dynamic)`: a `dynamic`
     # spliced into a fragment argument is not a valid query, and this one only showed up when the
     # door was asked over the wire — the pure `build/3` tests never reached the database.
+    # `tasks.project_id` is a text column and holds sentinels that are not projects — `_inbox`
+    # (1,154 rows), `system-improvement` — plus ids whose project row is gone. Grouping by the
+    # join is the only definition of "this task belongs to a project" that matches the project
+    # list the page draws from; grouping by the column put a 399-arrival "(unnamed project)" at
+    # the top of the page.
     from(t in Task,
+      left_join: p in Project,
+      on: p.tenant_id == t.tenant_id and fragment("?::text", p.id) == t.project_id,
       where: t.tenant_id == ^tenant,
-      group_by: t.project_id,
+      group_by: p.id,
       select: %{
-        project_id: t.project_id,
+        project_id: p.id,
         open: filter(count(t.id), t.status not in ^@closed),
         created: count(t.id),
         completed: count(t.completed_at),
@@ -260,8 +269,9 @@ defmodule BotArmyGtd.WorkPulse do
       "completed" => count_in_buckets(completed, buckets),
       "created_total" => agg.created || 0,
       "completed_total" => agg.completed || 0,
-      # Named for the reader: these are rows whose project_id was never set, and a view that
-      # quietly dropped them would make the total disagree with the number of open tasks.
+      # Named for the reader: rows no project row owns — the project was never set, or the id is
+      # the inbox, or the project is gone. A view that quietly dropped them would make the total
+      # disagree with the number of open tasks. 
       "weekly" =>
         Enum.map(buckets, fn week ->
           %{

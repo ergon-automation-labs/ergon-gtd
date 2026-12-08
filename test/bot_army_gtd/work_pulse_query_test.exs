@@ -44,6 +44,21 @@ defmodule BotArmyGtd.WorkPulseQueryTest do
     assert byte_size(dumped_tenant) == 16
   end
 
+  test "both queries count a task against the project row that owns it" do
+    # `tasks.project_id` is text and holds sentinels: `_inbox` (1,154 rows), `system-improvement`,
+    # and ids whose project row is gone. Grouping by the column put a 399-arrival "(unnamed
+    # project)" at the top of /circling. The join is the definition, so both queries need it.
+    for query <- [
+          WorkPulse.aggregate_query(@tenant),
+          WorkPulse.weekly_query(@tenant, :inserted_at, @monday)
+        ] do
+      ast = inspect(query, limit: :infinity)
+      assert ast =~ "left_join: p1 in BotArmyGtd.Schemas.Project"
+      assert ast =~ "p1.tenant_id == t0.tenant_id"
+      assert ast =~ "?::text"
+    end
+  end
+
   test "both weekly queries compile, one per date column" do
     for field <- [:inserted_at, :completed_at] do
       query = WorkPulse.weekly_query(@tenant, field, @monday)
