@@ -62,6 +62,7 @@ defmodule BotArmyGtd.Application do
       base_children ++
         maybe_add_consumer([]) ++
         maybe_add_health_responder([]) ++
+        maybe_add_health_door([]) ++
         maybe_add_outcome_tracker([])
 
     opts = [strategy: :one_for_one, name: BotArmyGtd.Supervisor]
@@ -167,8 +168,22 @@ defmodule BotArmyGtd.Application do
       do: children,
       else: [
         {BotArmyLibraryRuntime.Health.Responder,
-         [bot_name: :gtd, repo: BotArmyGtd.Repo, version: @version]}
+         [
+           bot_name: :gtd,
+           repo: BotArmyGtd.Repo,
+           version: @version,
+           # Shut until `BotArmyGtd.Health` says this node serves. A standby that answers
+           # reports `healthy` from a database it never reads, and every probe then gets
+           # two replies with no way to tell which node spoke.
+           enabled: false
+         ]}
       ]
+  end
+
+  defp maybe_add_health_door(children) do
+    if env() == :test or Application.get_env(:bot_army_library_runtime, :pack_mode, false),
+      do: children,
+      else: [{BotArmyGtd.Health, []} | children]
   end
 
   defp maybe_add_army_context_consumer(children) do
