@@ -1,0 +1,299 @@
+defmodule BotArmyGtd.WorkPulse do
+  @moduledoc """
+  Arrivals and completions per project per week — the facts a "circling the drain" question needs.
+
+  ## What this door can and cannot answer, measured rather than assumed
+
+  GTD keeps three dated facts about a task: `inserted_at`, `completed_at`, and `updated_at`.
+  The first two are *history*; the third is only the **latest** write, so a task edited in
+  November and again in December has one date and no record of the November touch.
+
+  There is no per-task event table: `task_checkouts` holds 19 rows against 2,018 tasks and is
+  used for agent coordination, not as a log; `task_notes` is specified
+  (`priv/repo/migrations/20261202000001_create_task_and_project_notes.exs`) but does not exist
+  in the production database yet; `log_entries` exists and is empty. So this door reports
+  **arrivals per week and completions per week** — both real — and a project's **last touch as
+  a single date**, never as a weekly series. A caller that draws a weekly touch curve would be
+  drawing an interpolation.
+
+  That limitation is the honest half of this door's answer, and it is why `note/1` says it out
+  loud: the instrument that would answer "how many weeks has this project been open and moving"
+  is a per-task event log, which is not written.
+
+  ## Shape
+
+      %{
+        "window" => %{"from" => "2026-09-14", "to" => "2026-12-07", "weeks" => 12},
+        "projects" => [
+          %{
+            "id" => "…", "name" => "…", "status" => "active",
+            "open" => 12, "oldest_open" => "2026-05-01", "oldest_open_days" => 220,
+            "last_touch" => "2026-12-05", "created" => 40, "completed" => 9,
+            "weeks" => [%{"week" => "2026-W49", "created" => 3, "completed" => 1}, …]
+          }
+        ],
+        "unassigned" => %{"open" => 5, "created" => 11, "completed" => 2},
+        "totals" => %{"projects" => 57, "open" => 443, "completed_in_window" => 61},
+        "note" => "…"
+      }
+  """
+
+  import Ecto.Query
+
+  alias BotArmyGtd.Repo
+  alias BotArmyGtd.Schemas.{Project, Task}
+
+  @default_weeks 12
+  @max_weeks 52
+  @closed ~w(done completed deleted archived)
+
+  @doc """
+  The pulse for one tenant over `weeks` ISO weeks ending in the week that contains `now`.
+  """
+  def weekly(tenant_id, opts \\ []) do
+    weeks = opts[:weeks] || @default_weeks
+    weeks = weeks |> to_int(@default_weeks) |> min(@max_weeks) |> max(1)
+    now = opts[:now] || NaiveDateTime.utc_now() |> NaiveDateTime.truncate(:second)
+
+    with {:ok, tenant} <- cast_tenant(tenant_id) do
+      {from, _to} = window(now, weeks)
+
+      try do
+        data = %{
+          aggregates: project_aggregates(tenant),
+          created: weekly_counts(tenant, :inserted_at, from),
+          completed: weekly_counts(tenant, :completed_at, from),
+          projects: list_projects(tenant)
+        }
+
+        {:ok, build(data, weeks, now)}
+      rescue
+        # A read that raises through a request/reply door answers nothing at all, and the caller
+        # cannot tell that from a timeout. Say what happened instead.
+        e -> {:error, {:read_failed, Exception.message(e)}}
+      end
+    end
+  end
+
+  @doc """
+  The answer, from rows already read. Public and pure so the arithmetic can be tested without a
+  database: a view whose policy is only reachable through a query is a view nobody can check.
+
+  `data` is `%{aggregates: %{project_id => %{open:, created:, completed:, oldest_open:, last_touch:}},
+  created: %{project_id => %{week_start => n}}, completed: %{...}, projects: [%{id:, name:, status:}]}`.
+  """
+  def build(data, weeks, now) do
+    {_from, monday} = window(now, weeks)
+    buckets = 0..(weeks - 1)//1 |> Enum.map(&week_of(&1, monday)) |> Enum.reverse()
+    aggregates = data[:aggregates] || %{}
+    weeks_created = data[:created] || %{}
+    weeks_completed = data[:completed] || %{}
+    projects = data[:projects] || []
+    names = Map.new(projects, &{to_string(&1.id), &1.name})
+    statuses = Map.new(projects, &{to_string(&1.id), &1.status})
+
+    rows =
+      (Map.keys(aggregates) ++ Map.keys(weeks_created) ++ Map.keys(weeks_completed))
+      |> Enum.reject(&(&1 in [nil, ""]))
+      |> Enum.uniq()
+      |> Enum.map(&project_row(&1, aggregates, weeks_created, weeks_completed, buckets, now))
+      |> Enum.map(fn row ->
+        row
+        |> Map.put("name", Map.get(names, row["id"], "(unnamed project)"))
+        |> Map.put("status", Map.get(statuses, row["id"], "unknown"))
+      end)
+      |> Enum.sort_by(&{-(&1["created"] || 0), &1["name"]})
+
+    %{
+      "window" => %{
+        # NOT Enum.min(buckets): a %Date{} compares by :day before :month, so the minimum of a
+        # span of Mondays is whichever one lands earliest in the month. Buckets are oldest-first.
+        "from" => Date.to_iso8601(List.first(buckets)),
+        "to" => Date.to_iso8601(monday),
+        "weeks" => weeks
+      },
+      "projects" => rows,
+      "unassigned" => unassigned(aggregates, weeks_created, weeks_completed, buckets),
+      "totals" => %{
+        "projects" => length(projects),
+        "open" => sum(rows, "open") + unassigned_open(aggregates),
+        "completed_in_window" => sum(rows, "completed") + unassigned_completed(weeks_completed)
+      },
+      "note" => note(weeks)
+    }
+  end
+
+  defp cast_tenant(tenant_id) do
+    case Ecto.UUID.cast(tenant_id || "") do
+      {:ok, uuid} -> {:ok, uuid}
+      :error -> {:error, :bad_tenant_id}
+    end
+  end
+
+  # ISO weeks start on Monday. The window is `weeks` Mondays back from the Monday of `now`'s week,
+  # so the first bucket is a whole week and the last one is the week we are standing in.
+  defp window(now, weeks) do
+    date = NaiveDateTime.to_date(now)
+    this_monday = Date.add(date, -(Date.day_of_week(date) - 1))
+    from = Date.add(this_monday, -7 * (weeks - 1))
+    {from, this_monday}
+  end
+
+  defp week_of(0, monday), do: monday
+  defp week_of(n, monday), do: Date.add(monday, -7 * n)
+
+  defp week_label(%Date{} = date) do
+    {year, week} = :calendar.iso_week_number({date.year, date.month, date.day})
+    "#{year}-W#{String.pad_leading(to_string(week), 2, "0")}"
+  end
+
+  defp weekly_counts(tenant, field, from_week) do
+    from_dt = NaiveDateTime.new!(from_week, ~T[00:00:00])
+
+    from(t in Task,
+      where:
+        t.tenant_id == ^tenant and not is_nil(field(t, ^field)) and field(t, ^field) >= ^from_dt,
+      group_by: [t.project_id, fragment("date_trunc('week', ?)", field(t, ^field))],
+      select: {t.project_id, fragment("date_trunc('week', ?)", field(t, ^field)), count(t.id)}
+    )
+    |> Repo.all()
+    |> Enum.reduce(%{}, fn {project_id, week, count}, acc ->
+      key = to_string(project_id || "")
+      Map.update(acc, key, %{week => count}, &Map.put(&1, week, count))
+    end)
+  end
+
+  defp project_aggregates(tenant) do
+    open_filter = dynamic([t], t.status not in ^@closed)
+
+    from(t in Task,
+      where: t.tenant_id == ^tenant,
+      group_by: t.project_id,
+      select: %{
+        project_id: t.project_id,
+        open: count(fragment("CASE WHEN ? THEN 1 END", ^open_filter)),
+        created: count(t.id),
+        completed: count(t.completed_at),
+        oldest_open: min(fragment("CASE WHEN ? THEN ? END", ^open_filter, t.inserted_at)),
+        last_touch: max(t.updated_at)
+      }
+    )
+    |> Repo.all()
+    |> Map.new(fn row -> {to_string(row.project_id || ""), row} end)
+  end
+
+  defp list_projects(tenant) do
+    from(p in Project,
+      where: p.tenant_id == ^tenant,
+      select: %{id: p.id, name: p.name, status: p.status}
+    )
+    |> Repo.all()
+  end
+
+  defp project_row(id, aggregates, weeks_created, weeks_completed, buckets, now) do
+    agg =
+      Map.get(aggregates, id, %{
+        open: 0,
+        created: 0,
+        completed: 0,
+        oldest_open: nil,
+        last_touch: nil
+      })
+
+    created = Map.get(weeks_created, id, %{})
+    completed = Map.get(weeks_completed, id, %{})
+    today = NaiveDateTime.to_date(now)
+
+    %{
+      "id" => id,
+      "open" => agg.open || 0,
+      "created" => count_in_buckets(created, buckets),
+      "completed" => count_in_buckets(completed, buckets),
+      "created_total" => agg.created || 0,
+      "completed_total" => agg.completed || 0,
+      "oldest_open" => iso(agg.oldest_open),
+      "oldest_open_days" => age_days(agg.oldest_open, today),
+      "last_touch" => iso(agg.last_touch),
+      "weeks" =>
+        Enum.map(buckets, fn week ->
+          %{
+            "week" => week_label(week),
+            "created" => Map.get(created, week, 0),
+            "completed" => Map.get(completed, week, 0)
+          }
+        end)
+    }
+  end
+
+  defp unassigned(aggregates, weeks_created, weeks_completed, buckets) do
+    agg = Map.get(aggregates, "", %{open: 0, created: 0, completed: 0})
+    created = Map.get(weeks_created, "", %{})
+    completed = Map.get(weeks_completed, "", %{})
+
+    %{
+      "open" => agg.open || 0,
+      "created" => count_in_buckets(created, buckets),
+      "completed" => count_in_buckets(completed, buckets),
+      "created_total" => agg.created || 0,
+      "completed_total" => agg.completed || 0,
+      # Named for the reader: these are rows whose project_id was never set, and a view that
+      # quietly dropped them would make the total disagree with the number of open tasks.
+      "weekly" =>
+        Enum.map(buckets, fn week ->
+          %{
+            "week" => week_label(week),
+            "created" => Map.get(created, week, 0),
+            "completed" => Map.get(completed, week, 0)
+          }
+        end)
+    }
+  end
+
+  defp count_in_buckets(counts, buckets),
+    do: Enum.reduce(buckets, 0, &(Map.get(counts, &1, 0) + &2))
+
+  defp unassigned_open(aggregates) do
+    case Map.get(aggregates, "") do
+      %{open: n} when is_integer(n) -> n
+      _ -> 0
+    end
+  end
+
+  defp unassigned_completed(weeks_completed) do
+    weeks_completed |> Map.get("", %{}) |> Map.values() |> Enum.sum()
+  end
+
+  defp sum(rows, key), do: Enum.reduce(rows, 0, &((&1[key] || 0) + &2))
+
+  defp iso(nil), do: nil
+  defp iso(%NaiveDateTime{} = dt), do: dt |> NaiveDateTime.to_date() |> Date.to_iso8601()
+  defp iso(%DateTime{} = dt), do: dt |> DateTime.to_date() |> Date.to_iso8601()
+  defp iso(%Date{} = d), do: Date.to_iso8601(d)
+
+  defp age_days(nil, _today), do: nil
+
+  defp age_days(dt, today) do
+    case Date.from_iso8601(iso(dt)) do
+      {:ok, date} -> Date.diff(today, date)
+      _ -> nil
+    end
+  end
+
+  defp note(weeks) do
+    "Arrivals come from inserted_at and completions from completed_at, so both are history. " <>
+      "A project's last touch is a single date, not a series: updated_at keeps only the latest " <>
+      "write and there is no per-task event log (#{weeks} weeks are shown; checkouts and notes " <>
+      "are too sparse to date a touch)."
+  end
+
+  defp to_int(value, _default) when is_integer(value), do: value
+
+  defp to_int(value, default) when is_binary(value) do
+    case Integer.parse(value) do
+      {n, _} -> n
+      :error -> default
+    end
+  end
+
+  defp to_int(_, default), do: default
+end

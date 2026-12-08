@@ -238,6 +238,11 @@ defmodule BotArmyGtd.NATS.Consumer do
       description: "Find stale inbox items"
     },
     %{
+      subject: "gtd.work.weekly",
+      type: :request_reply,
+      description: "Arrivals and completions per project per week (no per-task event log)"
+    },
+    %{
       subject: "gtd.review.coherence",
       type: :request_reply,
       description: "Check project-task coherence"
@@ -330,6 +335,7 @@ defmodule BotArmyGtd.NATS.Consumer do
     "gtd.para.cleanup",
     "gtd.review.weekly",
     "gtd.review.inbox_aging",
+    "gtd.work.weekly",
     "gtd.review.coherence",
     "gtd.goal.plan",
     "gtd.goal.status",
@@ -1201,6 +1207,36 @@ defmodule BotArmyGtd.NATS.Consumer do
 
             {:error, reason} ->
               Reply.error(inspect(reason), :coherence_failed)
+          end
+
+        reply_traced(state.conn, reply_to, response)
+      end
+    )
+
+    {:noreply, state}
+  end
+
+  @impl true
+  def handle_info(
+        {:msg, %{topic: "gtd.work.weekly", reply_to: reply_to, body: body} = msg},
+        state
+      )
+      when is_binary(reply_to) and reply_to != "" do
+    Tracing.with_consumer_span(
+      "gtd.work.weekly",
+      Map.get(msg, :headers, []),
+      fn ->
+        params = decode_body(body)
+
+        tenant_id =
+          params["tenant_id"] || Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
+
+        opts = if params["weeks"], do: [weeks: params["weeks"]], else: []
+
+        response =
+          case BotArmyGtd.WorkPulse.weekly(tenant_id, opts) do
+            {:ok, result} -> Reply.ok(result)
+            {:error, reason} -> Reply.error(inspect(reason), :work_pulse_failed)
           end
 
         reply_traced(state.conn, reply_to, response)
