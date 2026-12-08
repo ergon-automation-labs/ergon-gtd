@@ -18,6 +18,10 @@ defmodule BotArmyGtd.Health do
   The reconcile at boot is not belt-and-braces: `LeaderElection` announces its startup role
   from `init/1`, before this process exists, so that first callback lands on nothing. The
   door is opened from the applied role, then kept truthful by callbacks.
+
+  The subjects door (`bot.gtd.subjects`) is set in the same place, from
+  `Consumer.advertised_subjects/1`, so a standby advertises the empty list it serves rather
+  than the leader's hundred subjects.
   """
 
   use GenServer
@@ -25,6 +29,7 @@ defmodule BotArmyGtd.Health do
   require Logger
 
   alias BotArmyGtd.LeaderMonitor
+  alias BotArmyGtd.NATS.Consumer
   alias BotArmyLibraryRuntime.Health.Responder
 
   def start_link(_opts), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
@@ -42,6 +47,20 @@ defmodule BotArmyGtd.Health do
     end
 
     :ok
+  end
+
+  @doc """
+  What `bot.gtd.subjects` answers for a role: the subjects this node actually serves.
+
+  `Consumer.served_subjects/1` returns bare subject strings, which is what subscribe and
+  unsubscribe need. The door advertises `%{subject:, type:}` — no descriptions, because a
+  hundred invented one-liners is documentation nobody maintains and the subject name
+  already says what it does. A standby advertises the empty list it serves.
+  """
+  def advertised_subjects(is_leader?) do
+    Enum.map(Consumer.served_subjects(is_leader?), fn subject ->
+      %{subject: subject, type: :request_reply}
+    end)
   end
 
   @doc "Whether this node is answering `bot.gtd.health`. `nil` when the responder is absent."
@@ -78,6 +97,14 @@ defmodule BotArmyGtd.Health do
 
       _ ->
         if serving?, do: Responder.open(), else: Responder.close()
+
+        # The subjects door answers from the list this node actually serves, for the same
+        # reason the health door follows the role: a standby that advertises the leader's
+        # subjects is the same lie in a second place. Before this, `bot.gtd.subjects`
+        # answered `{"data":[],"ok":true}` on both nodes — a registry door that always
+        # says "nothing" is one monitors learn to ignore.
+        Responder.register_subjects(advertised_subjects(serving?))
+
         Logger.warning("[Health] bot.gtd.health is #{if serving?, do: "open", else: "shut"}")
     end
   end

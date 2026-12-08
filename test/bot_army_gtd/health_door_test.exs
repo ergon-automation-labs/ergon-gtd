@@ -43,6 +43,39 @@ defmodule BotArmyGtd.HealthDoorTest do
     end
   end
 
+  describe "the subjects door" do
+    # `bot.gtd.subjects` answered `{"data":[],"ok":true}` on 2026-12-08: the responder holds
+    # a list only if somebody hands it one, and nobody did on any bot that had a health door.
+
+    test "a leader advertises what it serves, and a standby advertises nothing" do
+      served = Health.advertised_subjects(true)
+      standby = Health.advertised_subjects(false)
+
+      # Vacuity guard: an empty leader list would make every assertion below pass.
+      assert length(served) > 20
+      assert standby == []
+      assert Enum.all?(served, &match?(%{subject: s, type: :request_reply} when is_binary(s), &1))
+      assert Enum.any?(served, &(&1.subject == "gtd.task.list"))
+    end
+
+    test "the door registers that list whenever it follows the role" do
+      start_responder()
+      start_supervised!({Health, []})
+
+      assert Health.role_changed(:primary) == :ok
+      Process.sleep(50)
+
+      # `:sys.get_state` rather than a public getter: the list is the responder's own
+      # bookkeeping, and a getter added to the runtime for one assertion is API nobody
+      # else needs.
+      assert :sys.get_state(Responder).subjects == Health.advertised_subjects(true)
+
+      assert Health.role_changed(:standby) == :ok
+      Process.sleep(50)
+      assert :sys.get_state(Responder).subjects == []
+    end
+  end
+
   describe "the startup wiring" do
     # Source guard: the two facts that keep a standby from answering are in files this
     # module does not execute in tests (the prod supervision tree is off under :test).
