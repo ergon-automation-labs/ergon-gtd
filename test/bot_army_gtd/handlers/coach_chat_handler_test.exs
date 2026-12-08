@@ -32,7 +32,14 @@ defmodule BotArmyGtd.Handlers.CoachChatHandlerTest do
     # handler reads them through those same seams, so nothing is installed or removed here. The
     # two publisher seams above are this file's own and are removed on exit.
     on_exit(fn ->
-      if Process.alive?(pid), do: Agent.stop(pid)
+      # The agent is linked to the test process, so it is usually dead by the time this runs.
+      # `Process.alive?/1` then says false and the stop would be skipped — but it can also be
+      # mid-exit, which answers true and then raises :noproc from GenServer.stop/1.
+      try do
+        Agent.stop(pid)
+      catch
+        :exit, _ -> :ok
+      end
 
       Application.delete_env(:bot_army_gtd, :coach_chat_publisher)
       Application.delete_env(:bot_army_gtd, :coach_job_publisher)
