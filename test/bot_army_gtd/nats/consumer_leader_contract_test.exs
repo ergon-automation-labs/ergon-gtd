@@ -39,6 +39,22 @@ defmodule BotArmyGtd.NATS.ConsumerLeaderContractTest do
     assert length(subjects) == 54
   end
 
+  # Measured on air 2026-12-10T22:41-22:56Z: the lease record named air, the node's
+  # renewals were rejected for fourteen minutes, `leader?/1` timed out inside the
+  # election server and returned false, and the consumer therefore subscribed to
+  # nothing. Every GTD door was silent while the bot held the lease.
+  test "an unreadable role keeps what the consumer already served" do
+    held = ["gtd.task.update", "gtd.task.get"]
+
+    assert Consumer.served_for_role(:unknown, held) == held
+    assert length(Consumer.served_for_role(:primary, held)) == 54
+    assert Consumer.served_for_role(:standby, held) == []
+  end
+
+  test "an unreadable role with nothing held is still silence" do
+    assert Consumer.served_for_role(:unknown, []) == []
+  end
+
   test "promotion subscribes to what is served but not already held" do
     assert Consumer.subjects_to_subscribe(true, []) == Consumer.served_subjects(true)
 

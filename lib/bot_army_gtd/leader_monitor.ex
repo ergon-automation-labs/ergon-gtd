@@ -20,6 +20,24 @@ defmodule BotArmyGtd.LeaderMonitor do
 
   def leader?, do: BotArmyLibraryRuntime.LeaderElection.leader?(@service)
 
+  @doc """
+  The role, with `:unknown` kept apart from `:standby`.
+
+  `LeaderElection.leader?/1` folds a timeout into `false`, so a caller cannot tell
+  "the election says this node is a standby" from "the election did not answer in
+  time". Live 2026-12-10T22:41-22:56Z: gtd held the lease and served none of its 54
+  subjects for fourteen minutes because every `leader?/1` call queued behind a 5s
+  lease request and came back `false` on timeout. A node that cannot be told its
+  role must keep answering with the role it last had, not demote itself.
+  """
+  def role do
+    case get_status() do
+      %{role: :unknown} -> :unknown
+      %{role: role} -> role
+      _ -> :unknown
+    end
+  end
+
   def get_status, do: BotArmyLibraryRuntime.LeaderElection.get_status(@service)
 
   @doc """
