@@ -34,7 +34,7 @@ defmodule BotArmyGtd.NATS.Consumer do
   import Ecto.Query
 
   alias BotArmyLibraryCore.NATS.Decoder
-  alias BotArmyGtd.NATS.DecodeError
+  alias BotArmyGtd.NATS.{DecodeError, DeleteReceipt}
 
   alias BotArmyGtd.Handlers.{
     ClaudeHandler,
@@ -1390,6 +1390,11 @@ defmodule BotArmyGtd.NATS.Consumer do
     handle_task_complete_request(msg, reply_to, state)
   end
 
+  defp dispatch_message(msg, "gtd.task.command.delete", reply_to, state)
+       when is_binary(reply_to) and reply_to != "" do
+    handle_task_delete_request(msg, reply_to, state)
+  end
+
   defp dispatch_message(msg, "gtd.project.create", reply_to, state)
        when is_binary(reply_to) and reply_to != "" do
     handle_project_create_request(msg, reply_to, state)
@@ -1485,6 +1490,36 @@ defmodule BotArmyGtd.NATS.Consumer do
 
       {:error, reason} ->
         error_response = Reply.error(inspect(reason), :create_failed)
+        reply_traced(state.conn, reply_to, error_response)
+    end
+  end
+
+  # A delete that answers `ok` without the store's own word is a claim, not a receipt.
+  # On air 2026-12-10 this subject applied the delete and answered nothing at all: it had
+  # no request handler, so it fell through to the fire-and-forget route and the caller
+  # could not tell a success from a timeout.
+  defp handle_task_delete_request(msg, reply_to, state) do
+    case Decoder.decode(msg.body) do
+      {:ok, decoded_message} ->
+        case TaskHandler.handle_delete(decoded_message) do
+          :ok ->
+            reply_traced(state.conn, reply_to, Reply.ok(DeleteReceipt.reply(decoded_message)))
+
+          {:error, %{code: code, reasoning: reason}} ->
+            reply_traced(state.conn, reply_to, Reply.error("#{code}: #{reason}", :delete_refused))
+
+          {:error, reason} ->
+            reply_traced(state.conn, reply_to, Reply.error(inspect(reason), :delete_failed))
+        end
+
+      {:error, reason} ->
+        error_response =
+          DecodeError.reply("gtd.task.command.delete", reason,
+            received: msg.body,
+            door: "bridge.task.delete",
+            payload: ~s({"task_id": "<uuid>"})
+          )
+
         reply_traced(state.conn, reply_to, error_response)
     end
   end
