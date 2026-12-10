@@ -380,6 +380,20 @@ defmodule BotArmyGtd.NATS.Consumer do
   def served_subjects(true), do: @gtd_subjects
   def served_subjects(false), do: @standby_subjects
 
+  @doc """
+  The subjects to subscribe for a role, where `:unknown` is not `:standby`.
+
+  A node whose lease read times out must keep serving what it already served: on
+  2026-12-10 a primary that could not read its own role dropped all 54 subjects for
+  fourteen minutes and every GTD door went silent while the bot was, in fact, the
+  lease holder. Unknown with nothing held is still silence — a standby that has never
+  been told it leads must not answer from a database it may not own.
+  """
+  def served_for_role(:primary, _held), do: @gtd_subjects
+  def served_for_role(:standby, _held), do: @standby_subjects
+  def served_for_role(:unknown, []), do: @standby_subjects
+  def served_for_role(:unknown, held) when is_list(held), do: held
+
   @doc "Subjects to subscribe on promotion: served now minus what we already hold."
   def subjects_to_subscribe(is_leader?, already_subscribed) do
     served_subjects(is_leader?) -- already_subscribed
@@ -733,26 +747,48 @@ defmodule BotArmyGtd.NATS.Consumer do
               Connection.subscribe_to_status()
               Logger.info("🟢 [Consumer] Connected to NATS, subscribing to GTD topics")
 
-              is_leader? = BotArmyGtd.LeaderMonitor.leader?()
+              # The role, with "the election did not answer" kept apart from "the
+              # election says standby" (2026-12-10: a primary whose lease renewals
+              # were rejected could not read its own role, and served 0 of 54
+              # subjects for fourteen minutes). Unknown keeps the subscriptions this
+              # process already held; only a definite standby drops them.
+              held = Enum.map(state.subscriptions, & &1.subject)
+              role = BotArmyGtd.LeaderMonitor.role()
 
-              if is_leader? do
-                Logger.info(
-                  "GTD consumer is the leader: subscribing to #{length(@gtd_subjects)} subjects"
-                )
-              else
-                Logger.warning(
-                  "GTD consumer is a STANDBY: subscribing to no GTD subjects (the leader answers them)"
-                )
+              case role do
+                :primary ->
+                  Logger.info(
+                    "GTD consumer is the leader: subscribing to #{length(@gtd_subjects)} subjects"
+                  )
+
+                :standby ->
+                  Logger.warning(
+                    "GTD consumer is a STANDBY: subscribing to no GTD subjects (the leader answers them)"
+                  )
+
+                :unknown when held == [] ->
+                  Logger.warning(
+                    "GTD role is UNKNOWN on connect and no subscriptions are held: " <>
+                      "staying silent rather than answering from a database this node may not own"
+                  )
+
+                :unknown ->
+                  Logger.warning(
+                    "GTD role is UNKNOWN on connect: keeping the #{length(held)} subjects " <>
+                      "this consumer already served (a slow lease read must not silence a primary)"
+                  )
               end
+
+              served = served_for_role(role, held)
 
               # Reconcile idempotently: drop whatever we still hold on this
               # connection before adding the role's set. GTD re-subscribes on every
               # {:nats, :connected} and :reconnect; without the drop each round
-              # appended another copy of all 46 subjects to the SAME connection
+              # appended another copy of every subject to the SAME connection
               # (2026-10-13: 303 subs on one cid after an air broker restart).
               unsubscribe_all(conn, state.subscriptions)
 
-              subscriptions = subscribe_all(conn, served_subjects(is_leader?), "connect")
+              subscriptions = subscribe_all(conn, served, "connect")
 
               deployment_status =
                 Application.get_env(:bot_army_gtd, :deployment_status, "deployed")
