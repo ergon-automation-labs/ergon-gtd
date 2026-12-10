@@ -48,8 +48,27 @@ defmodule BotArmyGtd.NATS.DeleteReceiptTest do
            }
   end
 
-  test "a read-back that fails says so instead of claiming an unverified success" do
-    body = DeleteReceipt.reply(delete_message(), store({:error, :not_found}))
+  test "a row the snapshot dropped is confirmed by the database, as already done" do
+    # Measured 16:47:57Z on 0.9.21: the second delete of a deleted row answered
+    # ok:true with artifact:null and read_back_error :not_found -- honest, but it
+    # read like a defect for work that had already been done.
+    expect(BotArmyGtd.TaskStoreMock, :get, fn _t, _id -> {:error, :not_found} end)
+    expect(BotArmyGtd.TaskStoreMock, :marked_deleted?, fn _t, _id -> true end)
+
+    body = DeleteReceipt.reply(delete_message(), BotArmyGtd.TaskStoreMock)
+
+    assert body["applied"] == true
+    assert body["already"] == true
+    assert body["artifact"]["value"] == "deleted"
+    assert body["artifact"]["source"] == "database"
+    refute body["read_back_error"]
+  end
+
+  test "a miss the database cannot confirm says so instead of claiming success" do
+    expect(BotArmyGtd.TaskStoreMock, :get, fn _t, _id -> {:error, :not_found} end)
+    expect(BotArmyGtd.TaskStoreMock, :marked_deleted?, fn _t, _id -> false end)
+
+    body = DeleteReceipt.reply(delete_message(), BotArmyGtd.TaskStoreMock)
 
     assert body["applied"] == true
     assert body["artifact"] == nil

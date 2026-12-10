@@ -17,9 +17,12 @@ defmodule BotArmyGtd.NATS.DeleteReceipt do
         "artifact" => %{"id" => "...", "field" => "status", "value" => "deleted",
                         "updated_at" => "..."}}
 
-  When the read-back itself fails, the reply says `"artifact" => nil` and names the
-  error. It does not pretend the write did not happen, and it does not claim it did
-  without evidence.
+  When the snapshot no longer holds the row -- which is what a delete does to it --
+  the receipt asks the database for the tombstone and reports
+  `"already" => true` with an artifact whose value is `"deleted"`. A snapshot miss
+  that the database cannot confirm says `"artifact" => nil` and names the error. The
+  reply never claims a write it cannot evidence, and never reports a second delete of
+  a deleted row as a failure.
   """
 
   @doc """
@@ -46,7 +49,26 @@ defmodule BotArmyGtd.NATS.DeleteReceipt do
         }
 
       {:error, reason} ->
-        %{"applied" => true, "artifact" => nil, "read_back_error" => inspect(reason)}
+        tombstoned(store, tenant_id, task_id, reason)
+    end
+  end
+
+  # The snapshot drops a row once its status leaves the active set, so the row this
+  # delete wrote is absent from it. Only the database can confirm the work was done.
+  defp tombstoned(store, tenant_id, task_id, reason) do
+    if function_exported?(store, :marked_deleted?, 2) and store.marked_deleted?(tenant_id, task_id) do
+      %{
+        "applied" => true,
+        "already" => true,
+        "artifact" => %{
+          "id" => task_id,
+          "field" => "status",
+          "value" => "deleted",
+          "source" => "database"
+        }
+      }
+    else
+      %{"applied" => true, "artifact" => nil, "read_back_error" => inspect(reason)}
     end
   end
 end
