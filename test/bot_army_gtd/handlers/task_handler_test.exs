@@ -472,6 +472,45 @@ defmodule BotArmyGtd.Handlers.TaskHandlerTest do
                BotArmyGtd.Handlers.TaskHandler.handle_delete(delete_message())
     end
 
+    test "a repeat delete is success, because the requested state already holds" do
+      # Measured 08:35:02Z on 0.9.19: a janitor's second pass answered
+      # `delete_failed :not_found` for every row it had already removed.
+      Application.put_env(:bot_army_gtd, :intelligence_request, fn _s, _p, _o ->
+        {:ok, %{"ok" => true, "data" => %{"verified" => true, "decision" => "approve"}}}
+      end)
+
+      expect(BotArmyGtd.TaskStoreMock, :get, fn _t, _id ->
+        {:ok, %{"id" => "task-to-delete", "title" => "already gone", "status" => "deleted"}}
+      end)
+
+      expect(BotArmyGtd.TaskStoreMock, :update, fn _id, _changes -> {:error, :not_found} end)
+
+      expect(BotArmyGtd.TaskStoreMock, :get, fn _t, _id ->
+        {:ok, %{"id" => "task-to-delete", "status" => "deleted"}}
+      end)
+
+      assert :ok = BotArmyGtd.Handlers.TaskHandler.handle_delete(delete_message())
+    end
+
+    test "a store that refuses the write for another reason still fails" do
+      Application.put_env(:bot_army_gtd, :intelligence_request, fn _s, _p, _o ->
+        {:ok, %{"ok" => true, "data" => %{"verified" => true, "decision" => "approve"}}}
+      end)
+
+      expect(BotArmyGtd.TaskStoreMock, :get, fn _t, _id ->
+        {:ok, %{"id" => "task-to-delete", "title" => "live", "status" => "active"}}
+      end)
+
+      expect(BotArmyGtd.TaskStoreMock, :update, fn _id, _changes -> {:error, :conflict} end)
+
+      expect(BotArmyGtd.TaskStoreMock, :get, fn _t, _id ->
+        {:ok, %{"id" => "task-to-delete", "status" => "active"}}
+      end)
+
+      assert {:error, :conflict} =
+               BotArmyGtd.Handlers.TaskHandler.handle_delete(delete_message())
+    end
+
     test "an unreachable gate fails closed" do
       Application.put_env(:bot_army_gtd, :intelligence_request, fn _s, _p, _o ->
         {:error, :timeout}
