@@ -34,7 +34,7 @@ defmodule BotArmyGtd.NATS.Consumer do
   import Ecto.Query
 
   alias BotArmyLibraryCore.NATS.Decoder
-  alias BotArmyGtd.NATS.{DecodeError, DeleteReceipt}
+  alias BotArmyGtd.NATS.{DecodeError, DeleteReceipt, WriteReceipt}
 
   alias BotArmyGtd.Handlers.{
     ClaudeHandler,
@@ -1524,13 +1524,34 @@ defmodule BotArmyGtd.NATS.Consumer do
     end
   end
 
+  # An act door answers with the row it read back, or it does not answer `ok`. Both
+  # write doors below share this so the two cannot drift into reporting different shapes
+  # for the same guarantee.
+  defp reply_write(conn, reply_to, decoded_message, fields) do
+    {requested, _} = Enum.split_with(fields, fn {_field, value} -> not is_nil(value) end)
+    expected = Map.new(requested)
+
+    case WriteReceipt.artifact(decoded_message, Map.keys(fields), expected) do
+      {:ok, artifact, extra} ->
+        reply_traced(conn, reply_to, Reply.applied(artifact, data: extra || %{}))
+
+      {:error, needs, reason} ->
+        reply_traced(conn, reply_to, Reply.not_applied(needs, reason: reason))
+    end
+  end
+
+  defp update_fields(decoded_message) do
+    decoded_message
+    |> Map.get("payload", %{})
+    |> WriteReceipt.update_fields()
+  end
+
   defp handle_task_update_request(msg, reply_to, state) do
     case Decoder.decode(msg.body) do
       {:ok, decoded_message} ->
         case TaskHandler.handle_update(decoded_message) do
           :ok ->
-            response = Reply.ok(%{})
-            reply_traced(state.conn, reply_to, response)
+            reply_write(state.conn, reply_to, decoded_message, update_fields(decoded_message))
 
           {:error, reason} ->
             error_response = Reply.error(inspect(reason), :update_failed)
@@ -1554,8 +1575,9 @@ defmodule BotArmyGtd.NATS.Consumer do
       {:ok, decoded_message} ->
         case TaskHandler.handle_complete(decoded_message) do
           :ok ->
-            response = Reply.ok(%{})
-            reply_traced(state.conn, reply_to, response)
+            # The store's word for a completion is "completed"; reading it back is the
+            # point, so the field list asks for it and asserts nothing.
+            reply_write(state.conn, reply_to, decoded_message, %{"status" => nil})
 
           {:error, reason} ->
             error_response = Reply.error(inspect(reason), :complete_failed)
