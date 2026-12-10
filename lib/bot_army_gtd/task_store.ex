@@ -82,6 +82,29 @@ defmodule BotArmyGtd.TaskStore do
   end
 
   @doc """
+  Decide whether a delete already happened, by asking the database.
+
+  The in-memory snapshot drops a row once its status leaves the active set, so a
+  missing row is not evidence that nothing was written. Measured 2026-12-10 16:40Z on
+  air (0.9.20): the second pass of a delete read `:not_found` from the snapshot for a
+  row the first pass had removed, and reported a failure for work that was done.
+
+  Returns `false` for an id that is not a UUID, a tenant mismatch, or a row that is
+  not deleted. A database error also yields `false`: this only upgrades a refusal to
+  a success when the tombstone is actually there.
+  """
+  def marked_deleted?(tenant_id, task_id) do
+    with {:ok, uuid} <- Ecto.UUID.cast(task_id),
+         %{} = db_task <- BotArmyGtd.Repo.get(BotArmyGtd.Schemas.Task, uuid) do
+      db_task.status == "deleted" and to_string(db_task.tenant_id) == to_string(tenant_id)
+    else
+      _ -> false
+    end
+  rescue
+    _ -> false
+  end
+
+  @doc """
   List all tasks for a tenant.
 
   Optional filters:

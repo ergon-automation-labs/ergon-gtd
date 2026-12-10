@@ -474,10 +474,9 @@ defmodule BotArmyGtd.Handlers.TaskHandler do
   # Private functions
 
   defp already_deleted?(tenant_id, task_id) do
-    case task_store().get(tenant_id, task_id) do
-      {:ok, %{"status" => "deleted"}} -> true
-      _ -> false
-    end
+    # The snapshot drops deleted rows, so ask the store's tombstone question instead of
+    # looking the row up: `get/2` answers :not_found for a row this delete wrote.
+    task_store().marked_deleted?(tenant_id, task_id)
   end
 
   # The one call out of this bot that asks another bot for a verdict. Injectable because

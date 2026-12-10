@@ -485,9 +485,8 @@ defmodule BotArmyGtd.Handlers.TaskHandlerTest do
 
       expect(BotArmyGtd.TaskStoreMock, :update, fn _id, _changes -> {:error, :not_found} end)
 
-      expect(BotArmyGtd.TaskStoreMock, :get, fn _t, _id ->
-        {:ok, %{"id" => "task-to-delete", "status" => "deleted"}}
-      end)
+      # The tombstone lives in the database, not the snapshot the delete emptied.
+      expect(BotArmyGtd.TaskStoreMock, :marked_deleted?, fn _t, _id -> true end)
 
       assert :ok = BotArmyGtd.Handlers.TaskHandler.handle_delete(delete_message())
     end
@@ -503,9 +502,7 @@ defmodule BotArmyGtd.Handlers.TaskHandlerTest do
 
       expect(BotArmyGtd.TaskStoreMock, :update, fn _id, _changes -> {:error, :conflict} end)
 
-      expect(BotArmyGtd.TaskStoreMock, :get, fn _t, _id ->
-        {:ok, %{"id" => "task-to-delete", "status" => "active"}}
-      end)
+      expect(BotArmyGtd.TaskStoreMock, :marked_deleted?, fn _t, _id -> false end)
 
       assert {:error, :conflict} =
                BotArmyGtd.Handlers.TaskHandler.handle_delete(delete_message())
