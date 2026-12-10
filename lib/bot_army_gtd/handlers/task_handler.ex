@@ -349,9 +349,22 @@ defmodule BotArmyGtd.Handlers.TaskHandler do
                 :ok
 
               {:error, reason} ->
-                Logger.error("Failed to delete task #{task_id}: #{inspect(reason)}")
-                publish_error(event_id, reason, "Failed to delete task", tenant_id, user_id)
-                {:error, reason}
+                # Already deleted is not a failure. The store refuses to set `deleted`
+                # twice, so a janitor's second run answered `delete_failed :not_found`
+                # on every row it had removed on the first run (measured 08:35:02Z on
+                # 0.9.19: a re-delete of a deleted task). `applied` means the requested
+                # state holds, not that a write happened -- so confirm the state and
+                # answer success if it already does.
+                case already_deleted?(tenant_id, task_id) do
+                  true ->
+                    Logger.info("Task already deleted: task_id=#{task_id}, event_id=#{event_id}")
+                    :ok
+
+                  false ->
+                    Logger.error("Failed to delete task #{task_id}: #{inspect(reason)}")
+                    publish_error(event_id, reason, "Failed to delete task", tenant_id, user_id)
+                    {:error, reason}
+                end
             end
 
           {:error, %{code: "unverified", reasoning: reasoning}} ->
@@ -459,6 +472,13 @@ defmodule BotArmyGtd.Handlers.TaskHandler do
   end
 
   # Private functions
+
+  defp already_deleted?(tenant_id, task_id) do
+    case task_store().get(tenant_id, task_id) do
+      {:ok, %{"status" => "deleted"}} -> true
+      _ -> false
+    end
+  end
 
   # The one call out of this bot that asks another bot for a verdict. Injectable because
   # the interesting branch -- an approved deletion -- cannot be reached in a test
