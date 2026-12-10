@@ -9,6 +9,11 @@ defmodule BotArmyGtd.TaskStoreBehaviour do
   @callback update(task_id :: String.t(), payload :: map()) :: {:ok, map()} | {:error, atom()}
   @callback complete(task_id :: String.t()) :: {:ok, map()} | {:error, atom()}
   @callback get(tenant_id :: String.t(), task_id :: String.t()) :: {:ok, map()} | {:error, atom()}
+
+  # Asks the database, not the in-memory snapshot, which drops rows once their status
+  # leaves the active set. A delete that re-runs must not read "already gone" as
+  # "broke": only the database keeps the tombstone.
+  @callback marked_deleted?(tenant_id :: String.t(), task_id :: String.t()) :: boolean()
   @callback list(tenant_id :: String.t()) :: {:ok, list(map())}
   @callback list(tenant_id :: String.t(), filters :: map()) :: {:ok, list(map())}
   @callback list_prioritized(tenant_id :: String.t()) :: {:ok, list(map())}
