@@ -326,7 +326,12 @@ defmodule BotArmyGtd.Handlers.TaskHandler do
 
         # Strategic Gate: Verify intent via the Intelligence Bridge
         case verify_deletion_intent(message, payload, tenant_id, user_id) do
-          {:ok, _verified} ->
+          # `verify_deletion_intent/4` answers `:ok` on approval and `{:error, _}` on
+          # every other outcome. This clause used to match `{:ok, _verified}`, which it
+          # never returns -- so an *approved* deletion raised `CaseClauseError` at this
+          # line and killed the consumer (measured 2026-12-10 08:15:57Z, gtd 0.9.17 on
+          # air, the first delete ever to reach this point).
+          :ok ->
             case scoped_update(tenant_id, task_id, %{"status" => "deleted"}) do
               {:ok, task} ->
                 Logger.info("Task deleted: task_id=#{task_id}, event_id=#{event_id}")
@@ -455,6 +460,14 @@ defmodule BotArmyGtd.Handlers.TaskHandler do
 
   # Private functions
 
+  # The one call out of this bot that asks another bot for a verdict. Injectable because
+  # the interesting branch -- an approved deletion -- cannot be reached in a test
+  # without a broker, and that branch was the broken one.
+  defp intelligence_request(subject, payload, opts) do
+    request = Application.get_env(:bot_army_gtd, :intelligence_request, &Publisher.request/3)
+    request.(subject, payload, opts)
+  end
+
   defp verify_deletion_intent(message, payload, tenant_id, user_id) do
     task_id = payload["task_id"]
     # Fetch current task state to provide context to the Decision Model
@@ -475,7 +488,7 @@ defmodule BotArmyGtd.Handlers.TaskHandler do
       "session_id" => Map.get(message, "session_id", "non-task-probe")
     }
 
-    case Publisher.request("bridge.nexus.intelligence.verify", verify_payload, timeout_ms: 10_000) do
+    case intelligence_request("bridge.nexus.intelligence.verify", verify_payload, timeout_ms: 10_000) do
       {:ok, %{"ok" => true, "data" => %{"verified" => true}}} ->
         :ok
 

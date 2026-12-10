@@ -380,4 +380,124 @@ defmodule BotArmyGtd.Handlers.TaskHandlerTest do
       }
     }
   end
+
+  describe "handle_delete/1, the one door that never worked" do
+    # Measured on air 2026-12-10: every `gtd.task.command.delete` died before the
+    # store write, at two different lines, for two different reasons --
+    # `Publisher.request/3` did not exist, then an approved deletion raised
+    # `CaseClauseError: no case clause matching: :ok`. Both are pinned here.
+    setup do
+      previous = Application.get_env(:bot_army_gtd, :intelligence_request)
+
+      on_exit(fn ->
+        if previous do
+          Application.put_env(:bot_army_gtd, :intelligence_request, previous)
+        else
+          Application.delete_env(:bot_army_gtd, :intelligence_request)
+        end
+      end)
+
+      :ok
+    end
+
+    test "an approved deletion deletes the row and answers :ok" do
+      Application.put_env(:bot_army_gtd, :intelligence_request, fn subject, payload, opts ->
+        assert subject == "bridge.nexus.intelligence.verify"
+        assert payload["action"] == "gtd.task.delete"
+        assert payload["payload"]["task_id"] == "task-to-delete"
+        assert opts[:timeout_ms] == 10_000
+
+        {:ok,
+         %{
+           "ok" => true,
+           "data" => %{"verified" => true, "decision" => "approve", "because" => "a duplicate"}
+         }}
+      end)
+
+      expect(BotArmyGtd.TaskStoreMock, :get, fn _tenant, "task-to-delete" ->
+        {:ok, %{"id" => "task-to-delete", "title" => "duplicate"}}
+      end)
+
+      # The behaviour's update is update/2: scoped_update/3 falls back to it when the
+      # store does not export update/3.
+      expect(BotArmyGtd.TaskStoreMock, :update, fn "task-to-delete", changes ->
+        assert changes == %{"status" => "deleted"}
+        {:ok, %{"id" => "task-to-delete", "status" => "deleted"}}
+      end)
+
+      assert :ok = BotArmyGtd.Handlers.TaskHandler.handle_delete(delete_message())
+    end
+
+    test "a refusal fails closed and names the refusal" do
+      Application.put_env(:bot_army_gtd, :intelligence_request, fn _s, _p, _o ->
+        {:ok,
+         %{
+           "ok" => true,
+           "data" => %{
+             "verified" => false,
+             "decision" => "refuse",
+             "code" => "rejected",
+             "reasoning" => "an open incident references this task"
+           }
+         }}
+      end)
+
+      expect(BotArmyGtd.TaskStoreMock, :get, fn _t, _id ->
+        {:ok, %{"id" => "task-to-delete", "title" => "live incident"}}
+      end)
+
+      assert {:error, :strategic_rejection} =
+               BotArmyGtd.Handlers.TaskHandler.handle_delete(delete_message())
+    end
+
+    test "a gate that could not decide is its own answer, not a refusal" do
+      Application.put_env(:bot_army_gtd, :intelligence_request, fn _s, _p, _o ->
+        {:ok,
+         %{
+           "ok" => true,
+           "data" => %{
+             "verified" => false,
+             "decision" => "unclear",
+             "code" => "unverified",
+             "reasoning" => "the request names no task_id"
+           }
+         }}
+      end)
+
+      expect(BotArmyGtd.TaskStoreMock, :get, fn _t, _id ->
+        {:ok, %{"id" => "task-to-delete", "title" => "probe"}}
+      end)
+
+      assert {:error, :verification_unclear} =
+               BotArmyGtd.Handlers.TaskHandler.handle_delete(delete_message())
+    end
+
+    test "an unreachable gate fails closed" do
+      Application.put_env(:bot_army_gtd, :intelligence_request, fn _s, _p, _o ->
+        {:error, :timeout}
+      end)
+
+      expect(BotArmyGtd.TaskStoreMock, :get, fn _t, _id ->
+        {:ok, %{"id" => "task-to-delete", "title" => "probe"}}
+      end)
+
+      assert {:error, :verification_failed} =
+               BotArmyGtd.Handlers.TaskHandler.handle_delete(delete_message())
+    end
+
+    defp delete_message do
+      %{
+        "event_id" => UUID.uuid4(),
+        "event" => "gtd.task.command.delete",
+        "timestamp" => DateTime.utc_now() |> DateTime.to_iso8601(),
+        "source" => "test_client",
+        "source_node" => "test_node",
+        "triggered_by" => "manual",
+        "schema_version" => "1.0",
+        "tenant_id" => "00000000-0000-0000-0000-000000000001",
+        "user_id" => nil,
+        "payload" => %{"task_id" => "task-to-delete"}
+      }
+    end
+  end
 end
