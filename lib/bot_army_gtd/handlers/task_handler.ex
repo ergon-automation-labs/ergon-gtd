@@ -349,6 +349,24 @@ defmodule BotArmyGtd.Handlers.TaskHandler do
                 {:error, reason}
             end
 
+          {:error, %{code: "unverified", reasoning: reasoning}} ->
+            # The third answer: the gate could not decide. Fail closed, like a refusal,
+            # but say which one it was -- "no" and "cannot say" want different replies
+            # from a person, and the old two-way wire could not tell them apart.
+            Logger.warning(
+              "Intelligence could not decide on task delete: task_id=#{task_id}, reason=#{reasoning}"
+            )
+
+            publish_error(
+              event_id,
+              :verification_unclear,
+              "Deletion not approved: the intelligence could not decide — #{reasoning}",
+              tenant_id,
+              user_id
+            )
+
+            {:error, :verification_unclear}
+
           {:error, %{code: "rejected", reasoning: reasoning}} ->
             Logger.warning(
               "Strategic rejection for task delete: task_id=#{task_id}, reason=#{reasoning}"

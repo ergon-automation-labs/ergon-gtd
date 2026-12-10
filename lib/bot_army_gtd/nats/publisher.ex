@@ -23,6 +23,22 @@ defmodule BotArmyGtd.NATS.Publisher do
   alias BotArmyLibraryRuntime.NATS.Publisher
 
   @doc """
+  Ask another bot a question, as this bot.
+
+  The deletion gate calls `Publisher.request("bridge.nexus.intelligence.verify", ...)`.
+  This module aliases the library publisher and defined only `publish/1`, so that call
+  resolved to nothing: every `gtd.task.command.delete` raised `UndefinedFunctionError`
+  (`BotArmyGtd.NATS.Publisher.request/3 is undefined or private`, task_handler.ex:460),
+  killed the consumer, and reconnected it -- measured 2026-12-10 08:07:19Z, gtd 0.9.16
+  on air. No delete ever reached the intelligence door, which is why a cleanup of 27
+  rows wrote zero deletes.
+
+  Delegates without reshaping: the library publisher owns the wire. This facade exists
+  so a caller in this bot never has to know which module the function lives in.
+  """
+  defdelegate request(subject, payload, opts \\ []), to: Publisher
+
+  @doc """
   Publish an event to NATS.
 
   The event map should contain:
