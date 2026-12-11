@@ -172,6 +172,10 @@ defmodule BotArmyGtd.Application do
            bot_name: :gtd,
            repo: BotArmyGtd.Repo,
            version: @version,
+           # Report the leader lease, not just "the process is up". On 2026-12-10 gtd
+           # answered `healthy` for fourteen minutes while every lease renewal was
+           # rejected and no subject was served.
+           lease_service: "gtd",
            # Shut until `BotArmyGtd.Health` says this node serves. A standby that answers
            # reports `healthy` from a database it never reads, and every probe then gets
            # two replies with no way to tell which node spoke.
