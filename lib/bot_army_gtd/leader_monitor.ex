@@ -18,7 +18,14 @@ defmodule BotArmyGtd.LeaderMonitor do
 
   @service "gtd"
 
-  def leader?, do: BotArmyLibraryRuntime.LeaderElection.leader?(@service)
+  @doc """
+  Whether this node may write.
+
+  Explicit about the third answer: `LeaderElection.leader?/1` now returns
+  `:unknown` when no election is registered, and `if leader?()` would make that
+  truthy. `role/0` decides; writes follow `:primary` only.
+  """
+  def leader?, do: role() == :primary
 
   @doc """
   The role, with `:unknown` kept apart from `:standby`.
@@ -31,11 +38,18 @@ defmodule BotArmyGtd.LeaderMonitor do
   role must keep answering with the role it last had, not demote itself.
   """
   def role do
-    case get_status() do
-      %{role: :unknown} -> :unknown
-      %{role: role} -> role
-      _ -> :unknown
+    case BotArmyLibraryRuntime.LeaderElection.role(@service) do
+      # `:unknown` means "nothing to ask" (the election is not registered right now),
+      # not "standby". Keep the role this node was last told it had, so a restarting
+      # election cannot silently turn a serving primary into a silent one — the
+      # 2026-12-10 fourteen-minute outage in miniature.
+      :unknown -> last_announced_role()
+      role -> role
     end
+  end
+
+  defp last_announced_role do
+    :persistent_term.get({__MODULE__, :last_role}, :unknown)
   end
 
   def get_status, do: BotArmyLibraryRuntime.LeaderElection.get_status(@service)
@@ -53,6 +67,7 @@ defmodule BotArmyGtd.LeaderMonitor do
   replies (2026-12-08).
   """
   def role_changed(role) do
+    :persistent_term.put({__MODULE__, :last_role}, role)
     Logger.warning("[LeaderMonitor] GTD role changed to #{role}")
     BotArmyGtd.NATS.Consumer.role_changed(role)
     BotArmyGtd.Health.role_changed(role)
