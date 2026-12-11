@@ -1,17 +1,37 @@
 defmodule BotArmyGtd.TaskStoreOutageTest.LeaderStub do
   @moduledoc false
-  # Stands in for BotArmyLibraryRuntime.LeaderElection when the test env has none:
-  # the store only needs a process that answers :leader? with true.
+  # Stands in for BotArmyLibraryRuntime.LeaderElection when the test env has none.
+  #
+  # Since library 0.14.109 the applied role is a cache read, not a
+  # `GenServer.call/3` (a call into a wedged election reported a serving primary as a
+  # standby for fourteen minutes on 2026-12-10). A stand-in therefore has to do what
+  # the election does: register the name AND announce the role. `announce/1` writes
+  # exactly the cache entry `LeaderElection.apply_role/2` writes.
   use GenServer
 
   @name :"Elixir.BotArmyLibraryRuntime.LeaderElection.gtd"
 
   def name, do: @name
 
-  def start_link(_opts), do: GenServer.start_link(__MODULE__, %{is_leader: true}, name: @name)
+  def start_link(opts) do
+    GenServer.start_link(__MODULE__, %{is_leader: Keyword.get(opts, :leader, true)}, name: @name)
+  end
+
+  @doc "Announce a role the way the election does — the cache is what callers read."
+  def announce(is_leader) when is_boolean(is_leader) do
+    role = if is_leader, do: :primary, else: :standby
+    :persistent_term.put({BotArmyLibraryRuntime.LeaderElection, "gtd"}, {self_role_owner(), role})
+    :ok
+  end
+
+  # The cache is keyed by the owning pid so a dead election answers :unknown.
+  defp self_role_owner, do: Process.whereis(@name)
 
   @impl true
-  def init(state), do: {:ok, state}
+  def init(state) do
+    announce(state.is_leader)
+    {:ok, state}
+  end
 
   @impl true
   def handle_call(:leader?, _from, state), do: {:reply, state.is_leader, state}
@@ -83,6 +103,7 @@ defmodule BotArmyGtd.TaskStoreOutageTest do
 
   defp become_leader(pid) do
     :sys.replace_state(pid, fn state -> %{state | is_leader: true} end)
+    LeaderStub.announce(true)
   end
 
   defp restore_leader(nil), do: :ok
@@ -90,6 +111,8 @@ defmodule BotArmyGtd.TaskStoreOutageTest do
   defp restore_leader(pid) do
     if Process.alive?(pid) do
       :sys.replace_state(pid, fn state -> %{state | is_leader: false} end)
+      # Leave nothing announced that would make another test's write look allowed.
+      LeaderStub.announce(false)
     end
   end
 
