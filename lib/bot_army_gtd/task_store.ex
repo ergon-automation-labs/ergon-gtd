@@ -441,7 +441,7 @@ defmodule BotArmyGtd.TaskStore do
 
               case BotArmyGtd.Repo.update_all(
                      from(t in BotArmyGtd.Schemas.Task, where: t.id == ^task_uuid),
-                     set: [status: "completed", completed_at: completed_at]
+                     set: completion_set(completed_at)
                    ) do
                 {1, _} ->
                   db_task = BotArmyGtd.Repo.get(BotArmyGtd.Schemas.Task, task_uuid)
@@ -461,7 +461,7 @@ defmodule BotArmyGtd.TaskStore do
 
           case BotArmyGtd.Repo.update_all(
                  from(t in BotArmyGtd.Schemas.Task, where: t.id == ^task_uuid),
-                 set: [status: "completed", completed_at: completed_at]
+                 set: completion_set(completed_at)
                ) do
             {1, _} ->
               db_task = BotArmyGtd.Repo.get(BotArmyGtd.Schemas.Task, task_uuid)
@@ -499,7 +499,7 @@ defmodule BotArmyGtd.TaskStore do
               query = from(t in BotArmyGtd.Schemas.Task, where: t.id == ^task_uuid)
 
               case BotArmyGtd.Repo.update_all(query,
-                     set: [status: "completed", completed_at: completed_at]
+                     set: completion_set(completed_at)
                    ) do
                 {1, _} ->
                   db_task = BotArmyGtd.Repo.get(BotArmyGtd.Schemas.Task, task_uuid)
@@ -939,6 +939,22 @@ defmodule BotArmyGtd.TaskStore do
 
   defp parse_due_date(_), do: nil
 
+  @doc """
+  The `set:` list for marking a task completed.
+
+  `Repo.update_all/3` does NOT run `timestamps()`'s autogenerate — that belongs to
+  `Repo.update/1`. So every completion path has to move `updated_at` itself, in one
+  place, or a caller watching the column is told nothing happened (measured
+  2026-12-10T22:22Z: `.complete` answered `updated_at` 22:22:41, the value the row had
+  before the 22:22:49Z write).
+
+  `completed_at` and `updated_at` carry the same instant: the completion IS the
+  modification.
+  """
+  def completion_set(completed_at) do
+    [status: "completed", completed_at: completed_at, updated_at: completed_at]
+  end
+
   defp handle_complete_scoped(task_id, tenant_id, task_uuid, state) do
     completed_at = NaiveDateTime.utc_now() |> NaiveDateTime.truncate(:second)
 
@@ -947,7 +963,7 @@ defmodule BotArmyGtd.TaskStore do
         where: t.id == ^task_uuid and t.tenant_id == ^Ecto.UUID.cast!(tenant_id)
       )
 
-    case BotArmyGtd.Repo.update_all(query, set: [status: "completed", completed_at: completed_at]) do
+    case BotArmyGtd.Repo.update_all(query, set: completion_set(completed_at)) do
       {1, _} ->
         db_task = BotArmyGtd.Repo.get(BotArmyGtd.Schemas.Task, task_uuid)
         completed_task = schema_to_map(db_task)
