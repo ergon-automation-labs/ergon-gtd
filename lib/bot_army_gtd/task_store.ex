@@ -105,6 +105,40 @@ defmodule BotArmyGtd.TaskStore do
   end
 
   @doc """
+  Cast an id, answering `nil` instead of raising.
+
+  The task map used to be a cast guard: a bad id only reached `Ecto.UUID.cast!/1`
+  when the snapshot held the task, so the raise was unreachable. The snapshot is no
+  longer consulted for existence, so the cast is the only guard left.
+  """
+  def task_uuid_or_nil(task_id) do
+    case Ecto.UUID.cast(task_id) do
+      {:ok, uuid} -> uuid
+      :error -> nil
+    end
+  end
+
+  @doc """
+  Read one task from the database, tenant-checked.
+
+  Used when the in-memory snapshot misses: the snapshot is loaded from the active
+  statuses only, so a completed or deleted row lives in the database alone. A
+  non-UUID id, a tenant mismatch and a database error all answer `:not_found` —
+  this widens what can be *read*, never what can be served to the wrong tenant.
+  """
+  def fetch_persisted(tenant_id, task_id) do
+    with {:ok, uuid} <- Ecto.UUID.cast(task_id),
+         %{} = db_task <- BotArmyGtd.Repo.get(BotArmyGtd.Schemas.Task, uuid),
+         true <- to_string(db_task.tenant_id) == to_string(tenant_id) do
+      {:ok, schema_to_map(db_task)}
+    else
+      _ -> {:error, :not_found}
+    end
+  rescue
+    _ -> {:error, :not_found}
+  end
+
+  @doc """
   List all tasks for a tenant.
 
   Optional filters:
@@ -369,13 +403,14 @@ defmodule BotArmyGtd.TaskStore do
   def handle_call({:update, task_id, payload}, _from, state) do
     # Gate write operations: only leader can update tasks
     if BotArmyGtd.LeaderMonitor.leader?() do
-      case Map.get(state, task_id) do
+      # No snapshot lookahead: `execute_update_transaction/2` already asks the
+      # database, and the snapshot holds only the ACTIVE statuses, so consulting it
+      # first turned "this row is completed" into "this row does not exist".
+      case task_uuid_or_nil(task_id) do
         nil ->
           {:reply, {:error, :not_found}, state}
 
-        _task ->
-          task_uuid = Ecto.UUID.cast!(task_id)
-
+        task_uuid ->
           case execute_update_transaction(task_uuid, payload) do
             {:ok, updated_db_task} ->
               updated_task = schema_to_map(updated_db_task)
@@ -409,13 +444,10 @@ defmodule BotArmyGtd.TaskStore do
     # :not_found for "I am not allowed to serve this" — the two answers are not
     # the same fact and must not share a word.
     if BotArmyGtd.LeaderMonitor.leader?() do
-      case Map.get(state, task_id) do
-        nil ->
-          {:reply, {:error, :not_found}, state}
-
-        task ->
-          do_update_scoped_task(task, task_id, tenant_id, payload, state)
-      end
+      # A snapshot miss is not evidence of absence — the snapshot holds the ACTIVE
+      # statuses only, and `execute_update_scoped_transaction/4` verifies the tenant
+      # in SQL. Passing `nil` means "not in the snapshot", not "not in the store".
+      do_update_scoped_task(Map.get(state, task_id), task_id, tenant_id, payload, state)
     else
       Logger.warning("TaskStore: Scoped update rejected (not leader)")
       {:reply, {:error, :not_leader}, state}
@@ -528,7 +560,10 @@ defmodule BotArmyGtd.TaskStore do
     if BotArmyGtd.LeaderMonitor.leader?() do
       case Map.get(state, task_id) do
         nil ->
-          {:reply, {:error, :not_found}, state}
+          # A miss is not evidence of absence — see the note on {:update, ...}.
+          # `gtd.task.get` answered `not_found` for every task completed before a
+          # restart, which is the one thing a read-back contract cannot afford.
+          {:reply, fetch_persisted(tenant_id, task_id), state}
 
         task ->
           # Verify tenant_id matches
@@ -859,32 +894,37 @@ defmodule BotArmyGtd.TaskStore do
   end
 
   defp do_update_scoped_task(task, task_id, tenant_id, payload, state) do
-    if task["tenant_id"] != tenant_id do
-      {:reply, {:error, :not_found}, state}
-    else
-      task_uuid = Ecto.UUID.cast!(task_id)
+    task_uuid = task_uuid_or_nil(task_id)
 
-      case execute_update_scoped_transaction(task_id, tenant_id, task_uuid, payload) do
-        {:ok, updated_db_task} ->
-          updated_task = schema_to_map(updated_db_task)
-          Logger.info("Updated task in database (tenant scoped): #{task_id}")
-          new_state = Map.put(state, task_id, updated_task)
-          {:reply, {:ok, updated_task}, new_state}
+    cond do
+      task_uuid == nil ->
+        {:reply, {:error, :not_found}, state}
 
-        {:error, :not_found} ->
-          {:reply, {:error, :not_found}, state}
+      task != nil and task["tenant_id"] != tenant_id ->
+        {:reply, {:error, :not_found}, state}
 
-        {:error, %Ecto.Changeset{} = changeset} ->
-          Logger.error("Failed to update task (tenant scoped): #{inspect(changeset.errors)}")
-          {:reply, {:error, changeset_error_reason(changeset)}, state}
+      true ->
+        case execute_update_scoped_transaction(task_id, tenant_id, task_uuid, payload) do
+          {:ok, updated_db_task} ->
+            updated_task = schema_to_map(updated_db_task)
+            Logger.info("Updated task in database (tenant scoped): #{task_id}")
+            new_state = Map.put(state, task_id, updated_task)
+            {:reply, {:ok, updated_task}, new_state}
 
-        {:error, reason} ->
-          Logger.error(
-            "Failed to update task (tenant scoped): database unavailable: #{inspect(reason)}"
-          )
+          {:error, :not_found} ->
+            {:reply, {:error, :not_found}, state}
 
-          {:reply, {:error, {:database_unavailable, reason}}, state}
-      end
+          {:error, %Ecto.Changeset{} = changeset} ->
+            Logger.error("Failed to update task (tenant scoped): #{inspect(changeset.errors)}")
+            {:reply, {:error, changeset_error_reason(changeset)}, state}
+
+          {:error, reason} ->
+            Logger.error(
+              "Failed to update task (tenant scoped): database unavailable: #{inspect(reason)}"
+            )
+
+            {:reply, {:error, {:database_unavailable, reason}}, state}
+        end
     end
   end
 
