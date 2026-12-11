@@ -69,6 +69,10 @@ defmodule BotArmyGtd.Schemas.Task do
       :source_metadata,
       :due_date,
       :completed_at,
+      # Cast so `TaskStore.completion_fields/2` can make a completion's
+      # `updated_at` the same instant as its `completed_at`. No payload maps
+      # straight onto this key, so a caller cannot set it.
+      :updated_at,
       :project_id,
       :goal_id,
       :parent_task_id,
