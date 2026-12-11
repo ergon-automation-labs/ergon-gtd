@@ -879,7 +879,10 @@ defmodule BotArmyGtd.TaskStore do
           {:reply, {:error, changeset_error_reason(changeset)}, state}
 
         {:error, reason} ->
-          Logger.error("Failed to update task (tenant scoped): database unavailable: #{inspect(reason)}")
+          Logger.error(
+            "Failed to update task (tenant scoped): database unavailable: #{inspect(reason)}"
+          )
+
           {:reply, {:error, {:database_unavailable, reason}}, state}
       end
     end
@@ -920,7 +923,10 @@ defmodule BotArmyGtd.TaskStore do
       "labels" => task.labels,
       "due_date" => if(task.due_date, do: task.due_date |> to_string(), else: nil),
       "completed_at" =>
-        if(task.completed_at, do: task.completed_at |> BotArmyLibraryRuntime.Timestamp.utc_iso8601(), else: nil),
+        if(task.completed_at,
+          do: task.completed_at |> BotArmyLibraryRuntime.Timestamp.utc_iso8601(),
+          else: nil
+        ),
       "result" => task.result,
       "verification" => task.verification,
       "created_at" => task.inserted_at |> BotArmyLibraryRuntime.Timestamp.utc_iso8601(),
@@ -955,6 +961,26 @@ defmodule BotArmyGtd.TaskStore do
     [status: "completed", completed_at: completed_at, updated_at: completed_at]
   end
 
+  @doc """
+  The attrs an *update* must add when it moves a task to `"completed"`.
+
+  `completion_set/1` covers the four `.complete` paths, which write with
+  `Repo.update_all/3`. The generic update path casts a changeset instead, and it
+  was the fifth completion path — measured on 2026-12-11 as a task reported
+  `status: "completed"` with `completed_at: nil`, because nothing set the column.
+
+  An update of a task that is already completed adds nothing: re-saving the
+  description of a finished task must not reset when it finished.
+  """
+  def completion_fields(%{status: "completed"}, "completed"), do: %{}
+
+  def completion_fields(_db_task, "completed") do
+    at = NaiveDateTime.utc_now() |> NaiveDateTime.truncate(:second)
+    %{"completed_at" => at, "updated_at" => at}
+  end
+
+  def completion_fields(_db_task, _status), do: %{}
+
   defp handle_complete_scoped(task_id, tenant_id, task_uuid, state) do
     completed_at = NaiveDateTime.utc_now() |> NaiveDateTime.truncate(:second)
 
@@ -978,27 +1004,28 @@ defmodule BotArmyGtd.TaskStore do
 
   defp build_and_update_task_changeset(db_task, payload) do
     due_date = parse_due_date(Map.get(payload, "due_date"))
+    status = Map.get(payload, "status", db_task.status)
 
-    changeset =
-      BotArmyGtd.Schemas.Task.changeset(
-        db_task,
-        %{
-          "title" => Map.get(payload, "title", db_task.title),
-          "description" => Map.get(payload, "description", db_task.description),
-          "status" => Map.get(payload, "status", db_task.status),
-          "priority" => Map.get(payload, "priority", db_task.priority),
-          "context" => Map.get(payload, "context", db_task.context),
-          "source" => Map.get(payload, "source", db_task.source),
-          "source_metadata" => Map.get(payload, "source_metadata", db_task.source_metadata),
-          "due_date" => due_date || db_task.due_date,
-          "result" => Map.get(payload, "result", db_task.result),
-          "project_id" => Map.get(payload, "project_id", db_task.project_id),
-          "goal_id" => Map.get(payload, "goal_id", db_task.goal_id),
-          "parent_task_id" => Map.get(payload, "parent_task_id", db_task.parent_task_id),
-          "labels" => Map.get(payload, "labels", db_task.labels),
-          "verification" => Map.get(payload, "verification", db_task.verification)
-        }
-      )
+    attrs =
+      %{
+        "title" => Map.get(payload, "title", db_task.title),
+        "description" => Map.get(payload, "description", db_task.description),
+        "status" => status,
+        "priority" => Map.get(payload, "priority", db_task.priority),
+        "context" => Map.get(payload, "context", db_task.context),
+        "source" => Map.get(payload, "source", db_task.source),
+        "source_metadata" => Map.get(payload, "source_metadata", db_task.source_metadata),
+        "due_date" => due_date || db_task.due_date,
+        "result" => Map.get(payload, "result", db_task.result),
+        "project_id" => Map.get(payload, "project_id", db_task.project_id),
+        "goal_id" => Map.get(payload, "goal_id", db_task.goal_id),
+        "parent_task_id" => Map.get(payload, "parent_task_id", db_task.parent_task_id),
+        "labels" => Map.get(payload, "labels", db_task.labels),
+        "verification" => Map.get(payload, "verification", db_task.verification)
+      }
+      |> Map.merge(completion_fields(db_task, status))
+
+    changeset = BotArmyGtd.Schemas.Task.changeset(db_task, attrs)
 
     case BotArmyGtd.Repo.update(changeset) do
       {:ok, updated} -> updated
