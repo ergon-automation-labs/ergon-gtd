@@ -1708,35 +1708,77 @@ defmodule BotArmyGtd.NATS.Consumer do
     end
   end
 
+  # What a project list request asks for, read out of the body without touching a store.
+  #
+  # `status` is read, because it was documented and accepted and then ignored: a caller asking
+  # for the active projects got the archive too, and could not tell that from a board that had
+  # more projects than it thought. An unknown status is refused rather than dropped, since a
+  # filter that silently does nothing is the defect this replaced.
+  @project_statuses ~w(active archived completed)
+
+  @doc """
+  Reads a `gtd.project.list` body into `{:ok, %{tenant_id:, status:}}` or `{:error, message}`.
+
+  Public so the parsing is assertable without a broker: the defect here was a filter that
+  never reached the store, and that is a fact about this function, not about NATS.
+  """
+  def project_list_query(body) when is_binary(body) do
+    default_tenant = Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
+
+    case Decoder.decode(body) do
+      {:ok, %{} = decoded} ->
+        payload = if is_map(decoded["payload"]), do: decoded["payload"], else: decoded
+        tenant_id = decode_tenant(payload, decoded, default_tenant)
+
+        case payload["status"] do
+          nil ->
+            {:ok, %{tenant_id: tenant_id, status: nil}}
+
+          status when status in @project_statuses ->
+            {:ok, %{tenant_id: tenant_id, status: status}}
+
+          other ->
+            {:error, unknown_project_status(other)}
+        end
+
+      _unreadable ->
+        {:ok, %{tenant_id: default_tenant, status: nil}}
+    end
+  end
+
+  defp decode_tenant(payload, decoded, default) do
+    case payload["tenant_id"] || decoded["tenant_id"] do
+      tid when is_binary(tid) and tid != "" -> tid
+      _ -> default
+    end
+  end
+
+  defp unknown_project_status(status) do
+    "status #{inspect(status)} is not one this bot knows. Send one of " <>
+      "#{Enum.join(@project_statuses, ", ")}, or omit it to list every project."
+  end
+
   defp handle_project_list_request(msg, reply_to, state) do
-    tenant_id =
-      case Decoder.decode(msg.body) do
-        {:ok, decoded} ->
-          case Map.get(decoded, "payload") do
-            %{"tenant_id" => tid} when is_binary(tid) and tid != "" ->
-              tid
-
-            _ ->
-              Map.get(
-                decoded,
-                "tenant_id",
-                Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
-              )
-          end
-
-        _ ->
-          Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
-      end
-
     project_store = Application.get_env(:bot_army_gtd, :project_store, BotArmyGtd.ProjectStore)
 
     response =
-      case project_store.list(tenant_id) do
-        {:ok, projects} ->
-          Reply.ok(%{"projects" => projects})
+      case project_list_query(msg.body) do
+        {:ok, %{tenant_id: tenant_id, status: status}} ->
+          filters = if status, do: %{"status" => status}, else: %{}
 
-        {:error, reason} ->
-          Reply.error(inspect(reason), :list_failed)
+          case project_store.list(tenant_id, filters) do
+            {:ok, projects} ->
+              # The filter is echoed so a caller can tell an empty result from an ignored
+              # argument: `status: "archived"` with nothing in it is an answer, and this is
+              # how the reply says which question it answered.
+              Reply.ok(%{"projects" => projects, "status" => status})
+
+            {:error, _reason} ->
+              Reply.error("the project list could not be read", :list_failed)
+          end
+
+        {:error, message} ->
+          Reply.error(message, :unknown_status)
       end
 
     reply_traced(state.conn, reply_to, response)
