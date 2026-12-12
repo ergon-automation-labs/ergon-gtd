@@ -56,10 +56,16 @@ defmodule BotArmyGtd.ProjectStore do
   @doc """
   List all projects for a tenant.
 
+  Optional filters, the same shape `TaskStore.list/2` takes:
+
+  - `"status"` — a string or a list of strings, from the schema's enum
+    (`active`, `archived`, `completed`). Absent means every status, which is what a
+    board wants and what an archive wants to look at.
+
   Returns `{:ok, projects}`.
   """
-  def list(tenant_id) when is_binary(tenant_id) do
-    GenServer.call(@server, {:list, tenant_id})
+  def list(tenant_id, filters \\ %{}) when is_binary(tenant_id) and is_map(filters) do
+    GenServer.call(@server, {:list, tenant_id, filters})
   end
 
   # Callbacks
@@ -178,7 +184,7 @@ defmodule BotArmyGtd.ProjectStore do
   end
 
   @impl true
-  def handle_call({:list, tenant_id}, _from, state) do
+  def handle_call({:list, tenant_id, filters}, _from, state) do
     # If state is empty, try to load from database (handles startup failure scenario)
     state_to_use =
       if map_size(state) == 0 do
@@ -203,9 +209,28 @@ defmodule BotArmyGtd.ProjectStore do
         state
       end
 
-    projects = state_to_use |> Map.values() |> Enum.filter(&(&1["tenant_id"] == tenant_id))
+    projects =
+      state_to_use
+      |> Map.values()
+      |> Enum.filter(&(&1["tenant_id"] == tenant_id))
+      |> apply_list_status_filter(Map.get(filters, "status"))
+
     {:reply, {:ok, projects}, state_to_use}
   end
+
+  # `nil` is "no filter", not "the nil status": a caller that did not ask must get everything,
+  # and a caller that asked for a status must not get the rest of the archive alongside it.
+  defp apply_list_status_filter(projects, nil), do: projects
+
+  defp apply_list_status_filter(projects, status) when is_binary(status) do
+    Enum.filter(projects, &(&1["status"] == status))
+  end
+
+  defp apply_list_status_filter(projects, statuses) when is_list(statuses) do
+    Enum.filter(projects, &(&1["status"] in statuses))
+  end
+
+  defp apply_list_status_filter(projects, _other), do: projects
 
   # Helper function to convert Ecto schema to map for GenServer state
   defp schema_to_map(%Project{} = project) do
