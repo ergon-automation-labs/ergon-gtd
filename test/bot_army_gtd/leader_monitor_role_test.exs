@@ -47,4 +47,13 @@ defmodule BotArmyGtd.LeaderMonitorRoleTest do
     assert LeaderMonitor.role() in [:primary, :unknown]
     assert LeaderMonitor.leader?() == true
   end
+
+  test "a replica is told its role once and keeps it with no election to ask" do
+    # GTD_NODE_ROLE=standby nodes do not run LeaderElection (Application.elects?/1).
+    # `serve_as/1` is what replaces the election's startup announcement, so the consumer
+    # stays silent and the health door stays shut from the first tick.
+    assert LeaderMonitor.serve_as(:standby) == :standby
+    assert LeaderMonitor.role() == :standby
+    assert LeaderMonitor.leader?() == false
+  end
 end

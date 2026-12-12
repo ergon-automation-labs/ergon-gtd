@@ -52,6 +52,34 @@ defmodule BotArmyGtd.LeaderMonitor do
     :persistent_term.get({__MODULE__, :last_role}, :unknown)
   end
 
+  @doc """
+  Fix this node's role for the rest of the boot, with no election behind it.
+
+  A `GTD_NODE_ROLE=standby` node is a replica, not a failover candidate: its JetStream
+  holds its **own** `KV_LEADER_ELECTION` stream, so it can only ever read a lease it
+  wrote itself. Measured 2026-12-12: air's stream was at sequence 2,473,385 while mini's
+  was at 2,462,2xx for the same key — two leases, two primaries. mini's standby role made
+  its acquisition attempt *jittered*, not withheld, so it acquired within milliseconds
+  and served `gtd.*` from a second database (2,185 tasks / 69 projects) while air served
+  from this one (2,201 / 74). `bridge.task.create` landed on mini and four follow-up
+  `bridge.task.update` calls were answered `:not_found` by air.
+
+  A node that must never answer GTD reads is a node that must never run the election:
+  the lease can tell it only what it wrote.
+  """
+  def serve_as(role) when role in [:primary, :standby] do
+    :persistent_term.put({__MODULE__, :last_role}, role)
+
+    require Logger
+
+    Logger.warning(
+      "[LeaderMonitor] GTD role fixed to #{role} for this boot (no election: this node's " <>
+        "lease store is its own)"
+    )
+
+    role
+  end
+
   def get_status, do: BotArmyLibraryRuntime.LeaderElection.get_status(@service)
 
   @doc """

@@ -104,16 +104,34 @@ defmodule BotArmyGtd.Application do
       role_str = BotArmyLibraryRuntime.ConfigLoader.get("GTD_NODE_ROLE", "primary")
       default_role = parse_role(role_str)
 
-      [
-        {BotArmyLibraryRuntime.LeaderElection,
-         service: "gtd",
-         node_name: leader_node_name(),
-         default_role: default_role,
-         on_role_change: {BotArmyGtd.LeaderMonitor, :role_changed, []}}
-        | children
-      ]
+      if elects?(role_str) do
+        [
+          {BotArmyLibraryRuntime.LeaderElection,
+           service: "gtd",
+           node_name: leader_node_name(),
+           default_role: default_role,
+           on_role_change: {BotArmyGtd.LeaderMonitor, :role_changed, []}}
+          | children
+        ]
+      else
+        # A standby is a replica and does not stand for election. Its JetStream has its
+        # own KV_LEADER_ELECTION stream, so the only lease it can read is one it wrote;
+        # running the election made every `standby` node a second primary within
+        # milliseconds (measured 2026-12-12: both air and mini subscribed `gtd.task.list`,
+        # two databases behind one subject name). Promotion is a config change and a
+        # deploy — see docs/runbooks/KNOWN_ISSUE_STANDBY_BOT_LIES_ABOUT_WRITES.md §8f.
+        BotArmyGtd.LeaderMonitor.serve_as(:standby)
+        children
+      end
     end
   end
+
+  @doc """
+  Whether this node runs the gtd leader election at all.
+
+  `false` for `GTD_NODE_ROLE=standby`: a replica holds a copy, not a candidacy.
+  """
+  def elects?(role_str), do: parse_role(role_str) == :primary
 
   # The salted env files carry LEADER_NODE_NAME ("air" / "mini"); nothing sets
   # NODE_NAME, so every node reported itself as "unknown" on the leader heartbeat

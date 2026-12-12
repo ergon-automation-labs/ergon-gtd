@@ -1549,11 +1549,17 @@ defmodule BotArmyGtd.NATS.Consumer do
         end
 
       {:error, reason} ->
+        # The hint has to name a door that answers. `bridge.task.delete` was never
+        # subscribed by the bridge (2026-12-12: /subsz on air listed task.create, list,
+        # get, search, update, complete, checkout, checkin, active — no delete), so a
+        # caller following this sentence got a 30 s timeout and concluded the house was
+        # down. The bridge's delete is a status transition behind the confirm gate, and
+        # the hint says so with the fields that gate needs.
         error_response =
           DecodeError.reply("gtd.task.command.delete", reason,
             received: msg.body,
-            door: "bridge.task.delete",
-            payload: ~s({"task_id": "<uuid>"})
+            door: "bridge.task.update",
+            payload: ~s({"task_id": "<uuid>", "status": "deleted", "confirmed": true})
           )
 
         reply_traced(state.conn, reply_to, error_response)
