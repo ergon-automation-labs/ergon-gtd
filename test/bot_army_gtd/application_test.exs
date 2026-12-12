@@ -66,4 +66,22 @@ defmodule BotArmyGtd.ApplicationTest do
     refute Process.whereis(BotArmyGtd.NATS.Consumer),
            "the NATS consumer booted in tests: it would subscribe to the live broker"
   end
+
+  # A standby is a replica: it must not stand for election at all. Its JetStream holds
+  # its own copy of KV_LEADER_ELECTION, so the only lease it can read is one it wrote —
+  # running the election turned every `standby` node into a second primary within
+  # milliseconds (2026-12-12: air and mini both subscribed gtd.task.list, each answering
+  # from its own database; a create landed on mini and air answered :not_found for the
+  # follow-up update). Promotion is a config change and a deploy, not a lease race.
+  test "a standby does not run the election; a primary does" do
+    assert BotArmyGtd.Application.elects?("primary")
+    refute BotArmyGtd.Application.elects?("standby")
+  end
+
+  test "an unset or unrecognised role still elects, so air cannot be silenced by a typo" do
+    # Fail-open is deliberate: the default node in the fleet is air, and a missing env
+    # file must not turn the primary into a replica. The standby is the explicit case.
+    assert BotArmyGtd.Application.elects?("")
+    assert BotArmyGtd.Application.elects?("whatever")
+  end
 end
