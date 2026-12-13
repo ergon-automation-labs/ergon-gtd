@@ -54,7 +54,7 @@ defmodule BotArmyGtd.NATS.Consumer do
   }
 
   alias BotArmyLibraryRuntime.Intent.ArmyOpinionVote
-  alias BotArmyLibraryRuntime.NATS.{Connection, Reply}
+  alias BotArmyLibraryRuntime.NATS.{Connection, Reply, Requirements}
   alias BotArmyLibraryRuntime.Registry
   alias BotArmyLibraryRuntime.Tracing
 
@@ -2043,8 +2043,11 @@ defmodule BotArmyGtd.NATS.Consumer do
     {:noreply, state}
   end
 
-  defp build_task_get_response(_task_store, _tenant_id, nil) do
-    Reply.error("task_id required", :missing_field)
+  # A request that names no task is refused by name, in the fleet's shape, not in this door's
+  # own words: `code: "missing_fields"`, a `missing` list, and an `origin` for whoever asked.
+  defp build_task_get_response(_task_store, _tenant_id, task_id)
+       when task_id in [nil, ""] do
+    refuse_missing("gtd.task.get", %{"task_id" => task_id})
   end
 
   defp build_task_get_response(task_store, tenant_id, task_id) do
@@ -2054,6 +2057,33 @@ defmodule BotArmyGtd.NATS.Consumer do
 
       {:error, reason} ->
         Reply.error(inspect(reason), :not_found)
+    end
+  end
+
+  # The three doors on this bot that cannot answer without a field, in one table. It grows door
+  # by door; a subject with no row is answered exactly as before, so a partial table cannot
+  # refuse a door it has not been taught about.
+  @requires %{
+    "gtd.task.get" => ["task_id"],
+    "gtd.task.checkout" => ["task_id", "agent_id"],
+    "gtd.task.checkin" => ["task_id", "agent_id"]
+  }
+
+  @doc false
+  # Public so a test can read the refusal a converted door answers without a broker: a reply
+  # built here, published by `reply_traced/3`.
+  def refuse_missing(subject, params) do
+    required = Requirements.required(@requires, subject)
+    Requirements.refuse(subject, required, Requirements.missing(params, required))
+  end
+
+  # The `else` of a `with` cannot see what the `with` bound, so the payload is read once more.
+  # A body that will not decode has no fields to name — and no field to blame either.
+  defp payload_or_empty(body) do
+    case Jason.decode(body) do
+      {:ok, %{"payload" => params}} when is_map(params) -> params
+      {:ok, params} when is_map(params) -> params
+      _ -> %{}
     end
   end
 
@@ -2116,7 +2146,7 @@ defmodule BotArmyGtd.NATS.Consumer do
       end
     else
       _ ->
-        Reply.error("task_id and agent_id required", :validation_error)
+        refuse_missing("gtd.task.checkout", payload_or_empty(body))
     end
   end
 
@@ -2156,7 +2186,7 @@ defmodule BotArmyGtd.NATS.Consumer do
       end
     else
       _ ->
-        Reply.error("task_id and agent_id required", :validation_error)
+        refuse_missing("gtd.task.checkin", payload_or_empty(body))
     end
   end
 
