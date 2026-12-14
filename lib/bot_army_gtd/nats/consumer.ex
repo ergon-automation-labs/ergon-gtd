@@ -1468,15 +1468,7 @@ defmodule BotArmyGtd.NATS.Consumer do
 
   defp dispatch_message(msg, topic, reply_to, state)
        when topic in @goal_request_subjects and is_binary(reply_to) and reply_to != "" do
-    case goal_request_answer(topic, msg.body) do
-      {:ok, answer} ->
-        reply_traced(state.conn, reply_to, answer)
-
-      {:error, reason} ->
-        # The handler answers its own refusals; this line says the door was heard, so a silent
-        # caller can be told apart from a silent bot.
-        Logger.debug("goal door #{topic} answered by its handler: #{inspect(reason)}")
-    end
+    reply_traced(state.conn, reply_to, goal_request_answer(topic, msg.body))
   end
 
   defp dispatch_message(msg, topic, _reply_to, _state) do
@@ -2093,8 +2085,12 @@ defmodule BotArmyGtd.NATS.Consumer do
   # because the fallback dispatch handed the message to the handler and dropped the return. A
   # door that computes an answer and throws it away looks exactly like a door that is down.
   @doc false
-  # Public so a test can ask one of these doors without a broker. Returns the reply binary the
-  # consumer publishes, or names why the handler answered for itself.
+  # Public so a test can ask one of these doors without a broker. Always returns the reply binary
+  # the consumer publishes: a caller that asked is owed an answer even when the handler refused.
+  #
+  # The handlers' own refusals go out as `publish_error/5` EVENTS, which nobody who asked is
+  # listening to — measured 2026-12-14: `gtd.goal.status` with an unknown plan_id ran, logged
+  # `Plan not found`, published an error event, and left the caller on the line for 15 s.
   def goal_request_answer(topic, body) when is_binary(body) do
     handler =
       case topic do
@@ -2107,16 +2103,32 @@ defmodule BotArmyGtd.NATS.Consumer do
     case Decoder.decode(body) do
       {:ok, decoded} ->
         case handler.(decoded) do
-          # The handler publishes its own refusal through `publish_error/5`, so replying here too
-          # would hand the caller two answers to one request.
-          {:ok, response} -> {:ok, Reply.ok(response)}
-          {:error, reason} -> {:error, {:handler_refused, reason}}
+          {:ok, response} -> Reply.ok(response)
+          {:error, reason} -> goal_refusal(topic, reason)
         end
 
       {:error, reason} ->
-        {:error, {:undecodable, reason}}
+        Reply.error(
+          "#{topic} needs a message envelope before its handler can read it; missing: #{missing_envelope_fields(reason)}",
+          :invalid_request
+        )
     end
   end
+
+  # The fleet's refusal shape where the reason names a field, and a sentence naming the door and
+  # what it decided otherwise. Never a bare `:not_found`: a caller has to be able to act on it.
+  defp goal_refusal(topic, {:missing_field, field}) do
+    Reply.missing_fields(topic, [field], [field])
+  end
+
+  defp goal_refusal(topic, reason) do
+    Reply.error("#{topic} could not answer: #{inspect(reason)}", :request_failed)
+  end
+
+  defp missing_envelope_fields({:missing_required_fields, fields}) when is_list(fields),
+    do: Enum.join(fields, ", ")
+
+  defp missing_envelope_fields(reason), do: inspect(reason)
 
   @doc false
   # Public so a test can read the refusal a converted door answers without a broker: a reply

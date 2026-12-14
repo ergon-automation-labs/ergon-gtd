@@ -25,6 +25,7 @@ defmodule BotArmyGtd.NATS.GoalRequestReplyTest do
   # turns the handler's return value into a reply, not what the plan table holds.
   defmodule PlanStoreStub do
     def list(_tenant_id, _filters), do: {:ok, []}
+    def get(_tenant_id, _plan_id), do: {:error, :not_found}
   end
 
   setup do
@@ -56,7 +57,7 @@ defmodule BotArmyGtd.NATS.GoalRequestReplyTest do
 
   describe "a goal door answers the caller who asked" do
     test "gtd.goal.list builds a reply instead of dropping its handler's return" do
-      assert {:ok, answer} = Consumer.goal_request_answer("gtd.goal.list", envelope(%{"filter" => "active"}))
+      answer = Consumer.goal_request_answer("gtd.goal.list", envelope(%{"filter" => "active"}))
 
       body = Jason.decode!(answer)
       assert body["ok"] == true
@@ -64,13 +65,33 @@ defmodule BotArmyGtd.NATS.GoalRequestReplyTest do
       assert body["data"]["plans"] == []
     end
 
-    test "gtd.goal.status answers a plan_id it was not given, by the handler's own refusal" do
-      assert {:error, {:handler_refused, _reason}} =
-               Consumer.goal_request_answer("gtd.goal.status", envelope(%{}))
+    test "gtd.goal.status refuses a missing plan_id in the fleet's shape, to the caller" do
+      body =
+        "gtd.goal.status"
+        |> Consumer.goal_request_answer(envelope(%{}))
+        |> Jason.decode!()
+
+      assert body["ok"] == false
+      assert body["code"] == "missing_fields"
+      assert body["missing"] == ["plan_id"]
     end
 
-    test "a body that is not an envelope is not a door being down" do
-      assert {:error, {:undecodable, _reason}} = Consumer.goal_request_answer("gtd.goal.list", "{}")
+    test "gtd.goal.status answers an unknown plan_id instead of publishing an event nobody asked for" do
+      body =
+        "gtd.goal.status"
+        |> Consumer.goal_request_answer(envelope(%{"plan_id" => "00000000-0000-0000-0000-0000000000ff"}))
+        |> Jason.decode!()
+
+      assert body["ok"] == false
+      assert body["error"] =~ "gtd.goal.status could not answer"
+    end
+
+    test "a body that is not an envelope names the fields the door could not find" do
+      body = "gtd.goal.list" |> Consumer.goal_request_answer("{}") |> Jason.decode!()
+
+      assert body["ok"] == false
+      assert body["code"] == "invalid_request"
+      assert body["error"] =~ "missing: event_id, event, schema_version"
     end
   end
 end
