@@ -9,6 +9,7 @@ defmodule BotArmyGtd.InboxItemStore do
   ## API
 
   - `create/1` - Create a new inbox item
+  - `claim_for_parse/1` - Claim an item for its one parse (idempotence)
   - `mark_processed/1` - Mark item as processed
   - `mark_discarded/1` - Mark item as discarded
   - `get/1` - Retrieve an inbox item by ID
@@ -18,6 +19,7 @@ defmodule BotArmyGtd.InboxItemStore do
 
   use GenServer
   require Logger
+  import Ecto.Query, only: [from: 2]
   alias BotArmyGtd.Repo
   alias BotArmyGtd.Schemas.InboxItem
 
@@ -36,6 +38,36 @@ defmodule BotArmyGtd.InboxItemStore do
   """
   def create(payload) when is_map(payload) do
     GenServer.call(@server, {:create, payload})
+  end
+
+  @doc """
+  Claim an inbox item for its one parse, atomically.
+
+  The LLM parse is a fan-out: on 2026-12-14 two `llm_proxy` instances each
+  answered one `llm.response.parse` and GTD created two tasks for one inbox
+  item, because nothing recorded that the item had already been parsed. The
+  status transition `pending -> clarified` is a single conditional UPDATE, so
+  exactly one caller can win regardless of how many handlers, nodes or
+  redeliveries see the same item.
+
+  Returns `{:ok, item}` for the winner, `{:error, :already_claimed}` for a
+  duplicate parse, `{:error, :not_found}` for an id this store has never seen.
+  """
+  @spec claim_for_parse(String.t()) ::
+          {:ok, map()} | {:error, :already_claimed | :not_found | :database_error}
+  def claim_for_parse(item_id) when is_binary(item_id) do
+    GenServer.call(@server, {:claim_for_parse, item_id})
+  end
+
+  @doc """
+  Return a claimed item to `pending`, so a parse that failed can be retried.
+
+  The claim is the retry guard: leaving an item `clarified` after its task
+  failed to store would turn the next attempt into a "duplicate".
+  """
+  @spec reopen(String.t()) :: {:ok, map()} | {:error, :not_found | :database_error}
+  def reopen(item_id) when is_binary(item_id) do
+    GenServer.call(@server, {:reopen, item_id})
   end
 
   @doc """
@@ -148,6 +180,89 @@ defmodule BotArmyGtd.InboxItemStore do
         Logger.error("Failed to create inbox item: #{inspect(changeset.errors)}")
         {:reply, {:error, :database_error}, state}
     end
+  end
+
+  @impl true
+  def handle_call({:claim_for_parse, item_id}, _from, state) do
+    case Ecto.UUID.cast(item_id) do
+      :error ->
+        {:reply, {:error, :not_found}, state}
+
+      {:ok, item_uuid} ->
+        now = NaiveDateTime.utc_now() |> NaiveDateTime.truncate(:second)
+
+        query =
+          from(i in InboxItem,
+            where: i.id == ^item_uuid and i.status == "pending"
+          )
+
+        case Repo.update_all(query,
+               set: [status: "clarified", processed_at: now, updated_at: now]
+             ) do
+          {1, nil} ->
+            case Repo.get(InboxItem, item_uuid) do
+              nil ->
+                {:reply, {:error, :not_found}, state}
+
+              db_item ->
+                item = schema_to_map(db_item)
+                Logger.info("Claimed inbox item for parsing: #{item_id}")
+                {:reply, {:ok, item}, Map.put(state, item_id, item)}
+            end
+
+          {0, nil} ->
+            # Zero rows means either the item is gone or it is no longer pending.
+            # Those are different answers for the caller: a replayed parse is not
+            # an error, and an unknown id must not be reported as one.
+            case Repo.get(InboxItem, item_uuid) do
+              nil ->
+                {:reply, {:error, :not_found}, state}
+
+              _already ->
+                {:reply, {:error, :already_claimed}, state}
+            end
+        end
+    end
+  rescue
+    error ->
+      Logger.error("Failed to claim inbox item #{item_id}: #{Exception.message(error)}")
+      {:reply, {:error, :database_error}, state}
+  end
+
+  @impl true
+  def handle_call({:reopen, item_id}, _from, state) do
+    case Ecto.UUID.cast(item_id) do
+      :error ->
+        {:reply, {:error, :not_found}, state}
+
+      {:ok, item_uuid} ->
+        now = NaiveDateTime.utc_now() |> NaiveDateTime.truncate(:second)
+
+        query =
+          from(i in InboxItem,
+            where: i.id == ^item_uuid and i.status == "clarified"
+          )
+
+        case Repo.update_all(query, set: [status: "pending", processed_at: nil, updated_at: now]) do
+          {1, nil} ->
+            case Repo.get(InboxItem, item_uuid) do
+              nil ->
+                {:reply, {:error, :not_found}, state}
+
+              db_item ->
+                item = schema_to_map(db_item)
+                Logger.info("Reopened inbox item after a failed parse: #{item_id}")
+                {:reply, {:ok, item}, Map.put(state, item_id, item)}
+            end
+
+          {0, nil} ->
+            {:reply, {:error, :not_found}, state}
+        end
+    end
+  rescue
+    error ->
+      Logger.error("Failed to reopen inbox item #{item_id}: #{Exception.message(error)}")
+      {:reply, {:error, :database_error}, state}
   end
 
   @impl true
@@ -290,7 +405,10 @@ defmodule BotArmyGtd.InboxItemStore do
       "source_metadata" => item.source_metadata,
       "received_at" => item.received_at |> BotArmyLibraryRuntime.Timestamp.utc_iso8601(),
       "processed_at" =>
-        if(item.processed_at, do: item.processed_at |> BotArmyLibraryRuntime.Timestamp.utc_iso8601(), else: nil),
+        if(item.processed_at,
+          do: item.processed_at |> BotArmyLibraryRuntime.Timestamp.utc_iso8601(),
+          else: nil
+        ),
       "status" => item.status,
       "created_at" => item.inserted_at |> BotArmyLibraryRuntime.Timestamp.utc_iso8601(),
       "updated_at" => item.updated_at |> BotArmyLibraryRuntime.Timestamp.utc_iso8601()
