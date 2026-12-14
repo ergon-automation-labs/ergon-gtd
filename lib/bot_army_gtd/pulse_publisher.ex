@@ -279,33 +279,49 @@ defmodule BotArmyGtd.PulsePublisher do
 
     Logger.debug("[PulsePublisher] Getting NATS connection...")
 
-    case GenServer.call(BotArmyLibraryRuntime.NATS.Connection, :get_connection, 5_000) do
-      {:ok, conn} ->
-        Logger.debug("[PulsePublisher] Got NATS connection, encoding pulse...")
-        json = Jason.encode!(pulse)
-
-        case Gnat.pub(conn, "bot.gtd.pulse", json) do
-          :ok ->
-            Logger.debug("[PulsePublisher] Published GTD pulse")
-
-          {:error, reason} ->
-            Logger.warning("[PulsePublisher] Failed to publish pulse: #{inspect(reason)}")
-        end
-
-        build_hydration_events(pulse, base_sequence)
-        |> Enum.each(&publish_hydration_event(conn, &1))
+    case publish_via_library("bot.gtd.pulse", pulse) do
+      {:ok, _subject} ->
+        Logger.debug("[PulsePublisher] Published GTD pulse")
 
       {:error, reason} ->
-        Logger.warning("[PulsePublisher] NATS unavailable, skipping pulse: #{inspect(reason)}")
+        Logger.warning("[PulsePublisher] Failed to publish pulse: #{inspect(reason)}")
     end
+
+    build_hydration_events(pulse, base_sequence)
+    |> Enum.each(&publish_hydration_event/1)
   rescue
     e ->
       Logger.warning("[PulsePublisher] Error publishing pulse: #{inspect(e)}")
   end
 
-  defp publish_hydration_event(conn, event) do
-    case Gnat.pub(conn, event["event"], Jason.encode!(event)) do
-      :ok ->
+  # Measured 2026-12-15: `Gnat.pub/3` on a connection that has just gone away does
+  # not return `{:error, :closed}` — it raises `MatchError` inside Gnat 1.16
+  # (`lib/gnat.ex:494` matches `{:ok, ref}`). Every 30 minutes, on the risk signal
+  # and the pulse, that raise killed the publishing task and the event was simply
+  # never sent: `Task #PID<..> started from BotArmyGtd.PulsePublisher terminating
+  # ** (stop) exited in: GenServer.call(#PID<..>, {:pub, "system.risk.signal", ..})`.
+  # `Publisher.publish/3` rescues exactly that and reports it, so the pulse path
+  # goes through it. A publish that cannot happen must be a log line, not a lost
+  # event.
+  defp publish_via_library(subject, payload) when is_map(payload) do
+    run_publish(subject, fn -> BotArmyLibraryRuntime.NATS.Publisher.publish(subject, payload) end)
+  end
+
+  # The fun is a parameter so the negative case is testable without a broker: a
+  # publish that raises `MatchError` (Gnat 1.16 on a closed connection) or exits
+  # must come back as an error value the caller can log.
+  @doc false
+  def run_publish(subject, fun) do
+    fun.()
+  rescue
+    e -> {:error, {:publish_raised, Exception.message(e)}}
+  catch
+    :exit, reason -> {:error, {:publish_exited, subject, reason}}
+  end
+
+  defp publish_hydration_event(event) do
+    case publish_via_library(event["event"], event) do
+      {:ok, _subject} ->
         :ok
 
       {:error, reason} ->

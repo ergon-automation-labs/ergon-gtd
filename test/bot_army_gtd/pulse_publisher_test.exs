@@ -36,4 +36,27 @@ defmodule BotArmyGtd.PulsePublisherTest do
     assert get_in(verification, ["payload", "status"]) == "pass"
     assert get_in(verification, ["payload", "sequence"]) == 10
   end
+
+  test "a publish that raises comes back as an error value, not a crash" do
+    # 2026-12-15: `Gnat.pub/3` on a closed connection raises MatchError inside
+    # Gnat 1.16 (lib/gnat.ex:494 — it matches `{:ok, ref}`), which killed the
+    # publishing task and dropped the event silently, every 30 minutes, on
+    # `system.risk.signal` and `bot.gtd.pulse`.
+    assert {:error, {:publish_raised, message}} =
+             PulsePublisher.run_publish("bot.gtd.pulse", fn ->
+               {:ok, _ref} = {:error, :closed}
+             end)
+
+    assert message =~ "no match"
+  end
+
+  test "a publish that exits comes back as an error value, not a crash" do
+    assert {:error, {:publish_exited, "bot.gtd.pulse", :closed}} =
+             PulsePublisher.run_publish("bot.gtd.pulse", fn -> exit(:closed) end)
+  end
+
+  test "a publish that works passes its result through" do
+    assert {:ok, "bot.gtd.pulse"} =
+             PulsePublisher.run_publish("bot.gtd.pulse", fn -> {:ok, "bot.gtd.pulse"} end)
+  end
 end
