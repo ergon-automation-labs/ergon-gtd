@@ -1411,6 +1411,10 @@ defmodule BotArmyGtd.NATS.Consumer do
     {:noreply, state}
   end
 
+  # Read by the guard below, so it must be defined above it: an attribute is expanded where the
+  # `def` that mentions it is written, not where the attribute finally lands.
+  @goal_request_subjects ["gtd.goal.list", "gtd.goal.status", "gtd.goal.plan", "gtd.goal.cancel"]
+
   defp dispatch_message(msg, "gtd.task.create", reply_to, state)
        when is_binary(reply_to) and reply_to != "" do
     handle_task_create_request(msg, reply_to, state)
@@ -1460,6 +1464,19 @@ defmodule BotArmyGtd.NATS.Consumer do
 
   defp dispatch_message(msg, "synapse.army_general.poll.broadcast", _reply_to, _state) do
     handle_gtd_poll_broadcast(msg)
+  end
+
+  defp dispatch_message(msg, topic, reply_to, state)
+       when topic in @goal_request_subjects and is_binary(reply_to) and reply_to != "" do
+    case goal_request_answer(topic, msg.body) do
+      {:ok, answer} ->
+        reply_traced(state.conn, reply_to, answer)
+
+      {:error, reason} ->
+        # The handler answers its own refusals; this line says the door was heard, so a silent
+        # caller can be told apart from a silent bot.
+        Logger.debug("goal door #{topic} answered by its handler: #{inspect(reason)}")
+    end
   end
 
   defp dispatch_message(msg, topic, _reply_to, _state) do
@@ -2068,6 +2085,38 @@ defmodule BotArmyGtd.NATS.Consumer do
     "gtd.task.checkout" => ["task_id", "agent_id"],
     "gtd.task.checkin" => ["task_id", "agent_id"]
   }
+
+  # The four `gtd.goal.*` handlers RETURN their answer (`{:ok, response}`) and expect the caller
+  # to publish it — they were written for the event path, where the return value is discarded.
+  # On 2026-12-14 that made two advertised request doors silent for twelve hours: the log shows
+  # `Plans listed: … count=0` at the instant the request arrived, and the caller got nothing,
+  # because the fallback dispatch handed the message to the handler and dropped the return. A
+  # door that computes an answer and throws it away looks exactly like a door that is down.
+  @doc false
+  # Public so a test can ask one of these doors without a broker. Returns the reply binary the
+  # consumer publishes, or names why the handler answered for itself.
+  def goal_request_answer(topic, body) when is_binary(body) do
+    handler =
+      case topic do
+        "gtd.goal.list" -> &PlanHandler.handle_goal_list/1
+        "gtd.goal.status" -> &PlanHandler.handle_goal_status/1
+        "gtd.goal.plan" -> &PlanHandler.handle_goal_plan/1
+        "gtd.goal.cancel" -> &PlanHandler.handle_goal_cancel/1
+      end
+
+    case Decoder.decode(body) do
+      {:ok, decoded} ->
+        case handler.(decoded) do
+          # The handler publishes its own refusal through `publish_error/5`, so replying here too
+          # would hand the caller two answers to one request.
+          {:ok, response} -> {:ok, Reply.ok(response)}
+          {:error, reason} -> {:error, {:handler_refused, reason}}
+        end
+
+      {:error, reason} ->
+        {:error, {:undecodable, reason}}
+    end
+  end
 
   @doc false
   # Public so a test can read the refusal a converted door answers without a broker: a reply
