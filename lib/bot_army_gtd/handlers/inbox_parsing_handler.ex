@@ -23,6 +23,10 @@ defmodule BotArmyGtd.Handlers.InboxParsingHandler do
     Application.get_env(:bot_army_gtd, :task_store, BotArmyGtd.TaskStore)
   end
 
+  defp inbox_item_store do
+    Application.get_env(:bot_army_gtd, :inbox_item_store, BotArmyGtd.InboxItemStore)
+  end
+
   @doc """
   Handle parsed inbox text response from LLM.
 
@@ -111,6 +115,56 @@ defmodule BotArmyGtd.Handlers.InboxParsingHandler do
         structured_data
       )
 
+    case claim_inbox_item(inbox_item_id) do
+      :ok -> create_task(task_payload, event_id, tenant_id, user_id, inbox_item_id)
+      {:skip, reason} -> skip_duplicate(inbox_item_id, reason, event_id)
+    end
+  end
+
+  # One inbox item is one task. The parse itself is a fan-out — measured
+  # 2026-12-14, two `llm_proxy` instances answered one `llm.response.parse` with
+  # distinct event ids and GTD created two tasks from `inbox_item_id`
+  # `c5e6a802-…` — so the item's own status is the only place a duplicate can be
+  # refused. `pending -> clarified` is one conditional UPDATE: the first parse
+  # wins, the replay is ignored.
+  #
+  # An unknown id is not a duplicate: a producer that never wrote an inbox item
+  # (or one whose item predates this store) still gets its task. A database
+  # error is not one either — losing a task is worse than repeating one.
+  defp claim_inbox_item(nil), do: :ok
+  defp claim_inbox_item(""), do: :ok
+
+  defp claim_inbox_item(inbox_item_id) do
+    case inbox_item_store().claim_for_parse(inbox_item_id) do
+      {:ok, _item} ->
+        :ok
+
+      {:error, :already_claimed} ->
+        {:skip, :already_parsed}
+
+      {:error, :not_found} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning(
+          "Could not claim inbox item #{inbox_item_id} (#{inspect(reason)}); creating the task anyway"
+        )
+
+        :ok
+    end
+  end
+
+  defp skip_duplicate(inbox_item_id, reason, event_id) do
+    # Not an error event: nothing failed, and a second parse of the same item is
+    # exactly what the claim exists to absorb.
+    Logger.info(
+      "Ignored #{inspect(reason)} parse: inbox_item_id=#{inspect(inbox_item_id)} event_id=#{event_id}"
+    )
+
+    :ok
+  end
+
+  defp create_task(task_payload, event_id, tenant_id, user_id, inbox_item_id) do
     case task_store().create(task_payload) do
       {:ok, task} ->
         Logger.info("Parsed task created: task_id=#{task["id"]}, event_id=#{event_id}")
@@ -118,6 +172,10 @@ defmodule BotArmyGtd.Handlers.InboxParsingHandler do
 
       {:error, reason} ->
         Logger.error("Failed to create task from parsed data: #{inspect(reason)}")
+
+        # Give the claim back: a failed create must not leave the item looking
+        # parsed, or the retry it deserves would be dropped as a duplicate.
+        release_claim(inbox_item_id)
 
         publish_error(
           event_id,
@@ -127,6 +185,19 @@ defmodule BotArmyGtd.Handlers.InboxParsingHandler do
           user_id
         )
     end
+  end
+
+  defp release_claim(nil), do: :ok
+  defp release_claim(""), do: :ok
+
+  defp release_claim(inbox_item_id) do
+    store = inbox_item_store()
+
+    if Code.ensure_loaded?(store) and function_exported?(store, :reopen, 1) do
+      store.reopen(inbox_item_id)
+    end
+
+    :ok
   end
 
   defp build_task_payload(
