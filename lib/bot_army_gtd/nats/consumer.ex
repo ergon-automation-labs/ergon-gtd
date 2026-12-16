@@ -120,6 +120,36 @@ defmodule BotArmyGtd.NATS.Consumer do
       type: :subscribe,
       description: "Request decomposition review"
     },
+    %{
+      subject: "gossip.intent.answer",
+      type: :publish,
+      description: "Answer a gossip intent proposal"
+    },
+    %{
+      subject: "gossip.social.reply",
+      type: :publish,
+      description: "Reply to a social gossip invite"
+    },
+    %{
+      subject: "gossip.poll.vote",
+      type: :publish,
+      description: "Vote in an army-wide poll"
+    },
+    %{
+      subject: "gtd.task.decompose",
+      type: :publish,
+      description: "Publish a task decomposition event"
+    },
+    %{
+      subject: "gossip.social.invite",
+      type: :publish,
+      description: "Invite others to a social gossip session"
+    },
+    %{
+      subject: "events.bot_army.intent.aborted",
+      type: :publish,
+      description: "Event: bot army intent aborted"
+    },
     %{subject: "gtd.project.create", type: :request_reply, description: "Create a project"},
     %{subject: "gtd.project.update", type: :request_reply, description: "Update a project"},
     %{subject: "gtd.project.list", type: :request_reply, description: "List projects"},
