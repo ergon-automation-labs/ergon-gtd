@@ -17,21 +17,18 @@ end
 # Default tenant ID for GTD (must match database tenant IDs)
 config :bot_army_gtd, :default_tenant_id, "00000000-0000-0000-0000-000000000001"
 
-# Keep test traffic isolated from shared dev/prod NATS.
-nats_host = System.get_env("NATS_HOST", "localhost")
+# NATS configuration for runtime transport.
+# Guarded so an inherited NATS_PORT (e.g. 4222 production) cannot leak into tests.
+if config_env() != :test do
+  nats_host = System.get_env("NATS_HOST", "localhost")
+  nats_port = String.to_integer(System.get_env("NATS_PORT", "4223"))
 
-nats_port =
-  if config_env() == :test do
-    4223
-  else
-    String.to_integer(System.get_env("NATS_PORT", "4223"))
-  end
-
-config :bot_army_library_runtime, :nats,
-  servers: [{nats_host, nats_port}],
-  ping_interval: 5000,
-  max_reconnect_attempts: 3,
-  reconnect_delay_ms: 100
+  config :bot_army_library_runtime, :nats,
+    servers: [{nats_host, nats_port}],
+    ping_interval: 5000,
+    max_reconnect_attempts: 3,
+    reconnect_delay_ms: 100
+end
 
 # Guard against accidental test fixture/event pollution by default.
 # Set GTD_REJECT_TEST_DATA=false to disable if needed.
