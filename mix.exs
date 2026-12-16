@@ -4,7 +4,7 @@ defmodule BotArmyGtd.MixProject do
   def project do
     [
       app: :bot_army_gtd,
-      version: "0.9.40",
+      version: "0.9.41",
       elixir: "~> 1.14",
       start_permanent: Mix.env() == :prod,
       deps: deps(),
