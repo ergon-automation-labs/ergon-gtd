@@ -2,18 +2,25 @@ defmodule BotArmyGtd.PulsePublisher do
   @moduledoc """
   Publishes periodic health pulses to Synapse.
 
-  GTD broadcasts full task and project state for Synapse context gathering.
-  Instead of Synapse making NATS requests (which timeout), GTD proactively
-  publishes its data every 30 minutes. Synapse's PulseListener caches this data
-  and context handlers read from the cache with zero-latency fallback.
+  GTD broadcasts a summary of its task and project state for Synapse context
+  gathering. Instead of Synapse making NATS requests (which timeout), GTD
+  proactively publishes a pulse every 30 minutes. Synapse's PulseListener caches
+  it and context handlers read from the cache with zero-latency fallback.
 
-  Pulse format includes full project and task data:
+  The pulse is a summary, never the corpus. It carried every task and project
+  record until 2026-12-17: with ~1,400 tasks that is ~2 MB, past the broker's
+  1 MiB `max_payload`, so the 30-minute publish had the broker close the
+  connection (`Maximum Payload Violation`) and the link died every half hour.
+  Consumers that need the records ask `gtd.task.list` / `gtd.project.list`.
+
+  Pulse format:
     {
       "bot": "gtd",
       "timestamp": "2026-04-25T10:25:00Z",
       "tenant_id": "...",
-      "projects": [...],
-      "tasks": [...],
+      "project_count": N,
+      "task_count": N,
+      "projects": [{"id": "...", "name": "..."}, ...],
       "observations": {
         "goals": {...},
         "total_active_tasks": N,
@@ -28,7 +35,7 @@ defmodule BotArmyGtd.PulsePublisher do
   alias BotArmyGtd.ProjectStore
   alias BotArmyGtd.TaskStore
 
-  # 5 minutes
+  # 30 minutes
   @publish_interval_ms 30 * 60 * 1000
   @health_interval_ms 30 * 1000
   @server __MODULE__
@@ -102,7 +109,13 @@ defmodule BotArmyGtd.PulsePublisher do
     end
   end
 
-  defp build_pulse(tasks, projects, tenant_id) do
+  @doc """
+  Builds the pulse payload: counts, project identities and the goal rollup.
+
+  Public so a test can hold the frame to a size the broker will accept. It was
+  private while it embedded every task record, and nothing measured it.
+  """
+  def build_pulse(tasks, projects, tenant_id) do
     now = DateTime.utc_now()
 
     goal_observations =
@@ -126,14 +139,21 @@ defmodule BotArmyGtd.PulsePublisher do
       "bot" => "gtd",
       "timestamp" => DateTime.to_iso8601(now),
       "tenant_id" => tenant_id,
-      "projects" => projects,
-      "tasks" => tasks,
+      "project_count" => length(projects),
+      "task_count" => total_active,
+      "projects" => Enum.map(projects, &project_identity/1),
       "observations" => %{
         "goals" => goal_observations,
         "total_active_tasks" => total_active,
         "health_signal" => health_signal
       }
     }
+  end
+
+  # Identity only: a project's description can be kilobytes and the pulse is
+  # broadcast on a subject whose frame must stay far below the broker's limit.
+  defp project_identity(project) do
+    %{"id" => project["id"], "name" => project["name"]}
   end
 
   defp calculate_task_age(task, now) do
@@ -172,7 +192,8 @@ defmodule BotArmyGtd.PulsePublisher do
     tenant_id = pulse["tenant_id"] || "default"
     total_active_tasks = get_in(pulse, ["observations", "total_active_tasks"]) || 0
     projects = pulse["projects"] || []
-    tasks = pulse["tasks"] || []
+    project_count = pulse["project_count"] || length(projects)
+    task_count = pulse["task_count"] || total_active_tasks
 
     health_status =
       if total_active_tasks > 100 do
@@ -220,8 +241,8 @@ defmodule BotArmyGtd.PulsePublisher do
           "dedupe_key" => "#{@source}:system.capability.snapshot",
           "sequence" => base_sequence + 1,
           "metadata" => %{
-            "project_count" => length(projects),
-            "task_count" => length(tasks)
+            "project_count" => project_count,
+            "task_count" => task_count
           }
         }
       },

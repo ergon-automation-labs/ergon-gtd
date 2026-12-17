@@ -7,8 +7,9 @@ defmodule BotArmyGtd.PulsePublisherTest do
   test "build_hydration_events returns synapse contract events" do
     pulse = %{
       "tenant_id" => "00000000-0000-0000-0000-000000000001",
-      "projects" => [%{"id" => "p1"}],
-      "tasks" => [%{"id" => "t1"}],
+      "project_count" => 1,
+      "task_count" => 12,
+      "projects" => [%{"id" => "p1", "name" => "one"}],
       "observations" => %{"total_active_tasks" => 12}
     }
 
@@ -35,6 +36,38 @@ defmodule BotArmyGtd.PulsePublisherTest do
     verification = Enum.at(events, 3)
     assert get_in(verification, ["payload", "status"]) == "pass"
     assert get_in(verification, ["payload", "sequence"]) == 10
+  end
+
+  test "the pulse is a summary, not the task corpus" do
+    # 2026-12-17: this payload carried every task and project record. At ~1,400
+    # tasks the frame was ~2 MB against the broker's 1 MiB max_payload, so the
+    # 30-minute publish had the broker close the connection and the link died
+    # every half hour. Consumers that need records ask gtd.task.list.
+    tasks =
+      for i <- 1..500 do
+        %{
+          "id" => "t#{i}",
+          "project_id" => "p#{rem(i, 20)}",
+          "description" => String.duplicate("task-body", 60)
+        }
+      end
+
+    projects =
+      for i <- 1..20 do
+        %{"id" => "p#{i}", "name" => "project #{i}", "description" => String.duplicate("d", 2000)}
+      end
+
+    pulse = PulsePublisher.build_pulse(tasks, projects, "default")
+    json = Jason.encode!(pulse)
+
+    assert byte_size(json) < 50_000
+    refute json =~ "task-body"
+    refute json =~ String.duplicate("d", 100)
+
+    assert pulse["task_count"] == 500
+    assert pulse["project_count"] == 20
+    assert get_in(pulse, ["observations", "total_active_tasks"]) == 500
+    assert length(pulse["projects"]) == 20
   end
 
   test "a publish that raises comes back as an error value, not a crash" do
