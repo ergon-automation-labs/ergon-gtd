@@ -410,6 +410,7 @@ defmodule BotArmyGtd.NATS.Consumer do
   def served_subjects(true) do
     Enum.filter(@subjects, fn sub -> sub.subject in @gtd_subjects end)
   end
+
   def served_subjects(false), do: @standby_subjects
 
   @doc """
@@ -428,7 +429,8 @@ defmodule BotArmyGtd.NATS.Consumer do
 
   @doc "Subjects to subscribe on promotion: served now minus what we already hold."
   def subjects_to_subscribe(is_leader?, already_subscribed) do
-    served_subjects(is_leader?) -- already_subscribed
+    served = served_subjects(is_leader?)
+    Enum.filter(served, fn sub -> sub.subject not in already_subscribed end)
   end
 
   @doc "Subscriptions to drop on demotion: all of them; nothing on promotion."
@@ -1101,7 +1103,11 @@ defmodule BotArmyGtd.NATS.Consumer do
       fn ->
         try do
           decomposition_store =
-            Application.get_env(:bot_army_gtd, :decomposition_store, BotArmyGtd.DecompositionStore)
+            Application.get_env(
+              :bot_army_gtd,
+              :decomposition_store,
+              BotArmyGtd.DecompositionStore
+            )
 
           tenant_id = extract_decomposition_tenant_id(body)
           response = fetch_due_decompositions_response(decomposition_store, tenant_id)
@@ -1231,7 +1237,8 @@ defmodule BotArmyGtd.NATS.Consumer do
           params = decode_body(body)
 
           tenant_id =
-            params["tenant_id"] || Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
+            params["tenant_id"] ||
+              Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
 
           skip_slugs = params["skip_slugs"] || []
           apply? = params["apply"] == true
@@ -1271,7 +1278,8 @@ defmodule BotArmyGtd.NATS.Consumer do
           params = decode_body(body)
 
           tenant_id =
-            params["tenant_id"] || Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
+            params["tenant_id"] ||
+              Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
 
           existing_archive_slugs = params["existing_archive_slugs"] || []
           apply? = params["apply"] == true
@@ -1311,7 +1319,8 @@ defmodule BotArmyGtd.NATS.Consumer do
           params = decode_body(body)
 
           tenant_id =
-            params["tenant_id"] || Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
+            params["tenant_id"] ||
+              Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
 
           window_days = params["window_days"]
           opts = if window_days, do: [window_days: window_days], else: []
@@ -1348,7 +1357,8 @@ defmodule BotArmyGtd.NATS.Consumer do
           params = decode_body(body)
 
           tenant_id =
-            params["tenant_id"] || Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
+            params["tenant_id"] ||
+              Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
 
           threshold = params["threshold_hours"]
           opts = if threshold, do: [threshold_hours: threshold], else: []
@@ -1388,7 +1398,8 @@ defmodule BotArmyGtd.NATS.Consumer do
           params = decode_body(body)
 
           tenant_id =
-            params["tenant_id"] || Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
+            params["tenant_id"] ||
+              Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
 
           response =
             case BotArmyGtd.ReviewEngine.project_coherence(tenant_id) do
@@ -1425,7 +1436,8 @@ defmodule BotArmyGtd.NATS.Consumer do
           params = decode_body(body)
 
           tenant_id =
-            params["tenant_id"] || Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
+            params["tenant_id"] ||
+              Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
 
           opts = if params["weeks"], do: [weeks: params["weeks"]], else: []
 
@@ -1544,7 +1556,7 @@ defmodule BotArmyGtd.NATS.Consumer do
     topic = msg.topic
     reply_to = Map.get(msg, :reply_to)
 
-    new_state =
+    next_state =
       Tracing.with_consumer_span(topic, Map.get(msg, :headers, []), fn ->
         try do
           dispatch_message(msg, topic, reply_to, state)
@@ -1555,8 +1567,21 @@ defmodule BotArmyGtd.NATS.Consumer do
         end
       end)
 
-    {:noreply, new_state}
+    {:noreply, next_consumer_state(next_state, state)}
   end
+
+  # `dispatch_message/4` answers someone else's message and has no state to hand back: its
+  # branches end in `reply_traced/3` (-> `Gnat.pub/4`'s `:ok`) or, through the fallback clause,
+  # in a Gossip handler (`Publisher.publish/2` -> `{:ok, subject}`). Both are receipts for the
+  # reply just sent, and either one used to become the GenServer state — so the NEXT request
+  # died on `state.conn`. On 2026-12-17 that was the whole read-path flap: every answered
+  # write poisoned the consumer with `:ok` or `{:ok, "gossip.social.reply"}`, and the read
+  # that followed it crashed.
+  #
+  # Take the value only when a branch actually returns a state, so a future branch that does
+  # get honoured, and no branch can ever silence the consumer for the messages after it.
+  defp next_consumer_state(%{conn: _} = next_state, _state), do: next_state
+  defp next_consumer_state(_receipt, state), do: state
 
   # Read by the guard below, so it must be defined above it: an attribute is expanded where the
   # `def` that mentions it is written, not where the attribute finally lands.
@@ -1618,9 +1643,13 @@ defmodule BotArmyGtd.NATS.Consumer do
     reply_traced(state.conn, reply_to, goal_request_answer(topic, msg.body))
   end
 
-  defp dispatch_message(msg, topic, _reply_to, _state) do
+  defp dispatch_message(msg, topic, _reply_to, state) do
     Logger.debug("Received NATS message on subject: #{topic}")
+
+    # The handler answers someone else's message and has no state of its own to return;
+    # without this line its publish result would be handed back as the next state.
     handle_fallback_message(msg, topic)
+    state
   end
 
   defp handle_fallback_message(msg, topic) do
@@ -2112,9 +2141,18 @@ defmodule BotArmyGtd.NATS.Consumer do
     Logger.error("[NATS] Consumer raised exception on #{msg.topic}: #{inspect(exception)}")
 
     if msg.reply_to do
-      response = Reply.error("the door is alive, the handler was not: #{inspect(exception)}", :handler_raised)
+      response =
+        Reply.error(
+          "the door is alive, the handler was not: #{inspect(exception)}",
+          :handler_raised
+        )
+
       reply_traced(state.conn, msg.reply_to, response)
     end
+
+    # The caller of this function keeps the return value as the consumer state, and
+    # `reply_traced/3` answers with `Gnat.pub/4`'s `:ok`.
+    state
   end
 
   defp reply_traced(conn, reply_to, body) do
