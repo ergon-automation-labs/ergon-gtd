@@ -407,7 +407,9 @@ defmodule BotArmyGtd.NATS.Consumer do
   to gtd's database or answers a read from it, and the standby's database is not
   the leader's.
   """
-  def served_subjects(true), do: @gtd_subjects
+  def served_subjects(true) do
+    Enum.filter(@subjects, fn sub -> sub.subject in @gtd_subjects end)
+  end
   def served_subjects(false), do: @standby_subjects
 
   @doc """
@@ -914,8 +916,14 @@ defmodule BotArmyGtd.NATS.Consumer do
       "gtd.army.opinion.vote",
       Map.get(msg, :headers, []),
       fn ->
-        resp = ArmyOpinionVote.build_reply(:gtd, body)
-        reply_traced(state.conn, reply_to, Jason.encode!(resp))
+        try do
+          resp = ArmyOpinionVote.build_reply(:gtd, body)
+          reply_traced(state.conn, reply_to, Jason.encode!(resp))
+        rescue
+          e -> refuse_raised(msg, state, e)
+        catch
+          kind, reason -> refuse_raised(msg, state, {kind, reason})
+        end
       end
     )
 
@@ -926,23 +934,29 @@ defmodule BotArmyGtd.NATS.Consumer do
   def handle_info({:msg, %{topic: "gtd.task.list", reply_to: reply_to, body: body} = msg}, state)
       when is_binary(reply_to) and reply_to != "" do
     Tracing.with_consumer_span("gtd.task.list", Map.get(msg, :headers, []), fn ->
-      task_store = Application.get_env(:bot_army_gtd, :task_store, BotArmyGtd.TaskStore)
+      try do
+        task_store = Application.get_env(:bot_army_gtd, :task_store, BotArmyGtd.TaskStore)
 
-      {tenant_id, limit, offset, filters} = parse_task_list_params(body)
+        {tenant_id, limit, offset, filters} = parse_task_list_params(body)
 
-      # Schedule task expiration asynchronously (don't block on response)
-      # Fire-and-forget: expiration happens in background, doesn't delay the response
-      spawn_link(fn ->
-        try do
-          TaskHandler.expire_active_tasks(tenant_id, nil)
-        rescue
-          e ->
-            Logger.debug("Background task expiration failed: #{inspect(e)}")
-        end
-      end)
+        # Schedule task expiration asynchronously (don't block on response)
+        # Fire-and-forget: expiration happens in background, doesn't delay the response
+        spawn_link(fn ->
+          try do
+            TaskHandler.expire_active_tasks(tenant_id, nil)
+          rescue
+            e ->
+              Logger.debug("Background task expiration failed: #{inspect(e)}")
+          end
+        end)
 
-      response = fetch_task_list_response(task_store, tenant_id, filters, limit, offset)
-      reply_traced(state.conn, reply_to, response)
+        response = fetch_task_list_response(task_store, tenant_id, filters, limit, offset)
+        reply_traced(state.conn, reply_to, response)
+      rescue
+        e -> refuse_raised(msg, state, e)
+      catch
+        kind, reason -> refuse_raised(msg, state, {kind, reason})
+      end
     end)
 
     {:noreply, state}
@@ -952,20 +966,26 @@ defmodule BotArmyGtd.NATS.Consumer do
   def handle_info({:msg, %{topic: "gtd.task.get", reply_to: reply_to, body: body} = msg}, state)
       when is_binary(reply_to) and reply_to != "" do
     Tracing.with_consumer_span("gtd.task.get", Map.get(msg, :headers, []), fn ->
-      task_store = Application.get_env(:bot_army_gtd, :task_store, BotArmyGtd.TaskStore)
+      try do
+        task_store = Application.get_env(:bot_army_gtd, :task_store, BotArmyGtd.TaskStore)
 
-      {tenant_id, task_id} =
-        case Jason.decode(body) do
-          {:ok, params} ->
-            tid = extract_tenant_id_from_params(params)
-            {tid, params["task_id"]}
+        {tenant_id, task_id} =
+          case Jason.decode(body) do
+            {:ok, params} ->
+              tid = extract_tenant_id_from_params(params)
+              {tid, params["task_id"]}
 
-          _ ->
-            {Application.get_env(:bot_army_gtd, :default_tenant_id, "default"), nil}
-        end
+            _ ->
+              {Application.get_env(:bot_army_gtd, :default_tenant_id, "default"), nil}
+          end
 
-      response = build_task_get_response(task_store, tenant_id, task_id)
-      reply_traced(state.conn, reply_to, response)
+        response = build_task_get_response(task_store, tenant_id, task_id)
+        reply_traced(state.conn, reply_to, response)
+      rescue
+        e -> refuse_raised(msg, state, e)
+      catch
+        kind, reason -> refuse_raised(msg, state, {kind, reason})
+      end
     end)
 
     {:noreply, state}
@@ -978,26 +998,32 @@ defmodule BotArmyGtd.NATS.Consumer do
       )
       when is_binary(reply_to) and reply_to != "" do
     Tracing.with_consumer_span("gtd.task.search", Map.get(msg, :headers, []), fn ->
-      task_store = Application.get_env(:bot_army_gtd, :task_store, BotArmyGtd.TaskStore)
+      try do
+        task_store = Application.get_env(:bot_army_gtd, :task_store, BotArmyGtd.TaskStore)
 
-      {tenant_id, query, filters, pagination} = parse_search_params(body)
+        {tenant_id, query, filters, pagination} = parse_search_params(body)
 
-      response =
-        case task_store.search(tenant_id, query, filters, pagination) do
-          {:ok, {tasks, total_count}} ->
-            Reply.ok(%{
-              "tasks" => tasks,
-              "total_count" => total_count,
-              "limit" => Map.get(pagination, "limit"),
-              "offset" => Map.get(pagination, "offset"),
-              "query" => query
-            })
+        response =
+          case task_store.search(tenant_id, query, filters, pagination) do
+            {:ok, {tasks, total_count}} ->
+              Reply.ok(%{
+                "tasks" => tasks,
+                "total_count" => total_count,
+                "limit" => Map.get(pagination, "limit"),
+                "offset" => Map.get(pagination, "offset"),
+                "query" => query
+              })
 
-          {:error, reason} ->
-            Reply.error(inspect(reason), :search_failed)
-        end
+            {:error, reason} ->
+              Reply.error(inspect(reason), :search_failed)
+          end
 
-      reply_traced(state.conn, reply_to, response)
+        reply_traced(state.conn, reply_to, response)
+      rescue
+        e -> refuse_raised(msg, state, e)
+      catch
+        kind, reason -> refuse_raised(msg, state, {kind, reason})
+      end
     end)
 
     {:noreply, state}
@@ -1010,8 +1036,14 @@ defmodule BotArmyGtd.NATS.Consumer do
       )
       when is_binary(reply_to) and reply_to != "" do
     Tracing.with_consumer_span("gtd.task.checkout", Map.get(msg, :headers, []), fn ->
-      response = handle_task_checkout(body)
-      reply_traced(state.conn, reply_to, response)
+      try do
+        response = handle_task_checkout(body)
+        reply_traced(state.conn, reply_to, response)
+      rescue
+        e -> refuse_raised(msg, state, e)
+      catch
+        kind, reason -> refuse_raised(msg, state, {kind, reason})
+      end
     end)
 
     {:noreply, state}
@@ -1024,8 +1056,14 @@ defmodule BotArmyGtd.NATS.Consumer do
       )
       when is_binary(reply_to) and reply_to != "" do
     Tracing.with_consumer_span("gtd.task.checkin", Map.get(msg, :headers, []), fn ->
-      response = handle_task_checkin(body)
-      reply_traced(state.conn, reply_to, response)
+      try do
+        response = handle_task_checkin(body)
+        reply_traced(state.conn, reply_to, response)
+      rescue
+        e -> refuse_raised(msg, state, e)
+      catch
+        kind, reason -> refuse_raised(msg, state, {kind, reason})
+      end
     end)
 
     {:noreply, state}
@@ -1038,8 +1076,14 @@ defmodule BotArmyGtd.NATS.Consumer do
       )
       when is_binary(reply_to) and reply_to != "" do
     Tracing.with_consumer_span("gtd.task.checkout.query", Map.get(msg, :headers, []), fn ->
-      response = handle_task_checkout_query(body)
-      reply_traced(state.conn, reply_to, response)
+      try do
+        response = handle_task_checkout_query(body)
+        reply_traced(state.conn, reply_to, response)
+      rescue
+        e -> refuse_raised(msg, state, e)
+      catch
+        kind, reason -> refuse_raised(msg, state, {kind, reason})
+      end
     end)
 
     {:noreply, state}
@@ -1055,12 +1099,18 @@ defmodule BotArmyGtd.NATS.Consumer do
       "gtd.decomposition.list_due",
       Map.get(msg, :headers, []),
       fn ->
-        decomposition_store =
-          Application.get_env(:bot_army_gtd, :decomposition_store, BotArmyGtd.DecompositionStore)
+        try do
+          decomposition_store =
+            Application.get_env(:bot_army_gtd, :decomposition_store, BotArmyGtd.DecompositionStore)
 
-        tenant_id = extract_decomposition_tenant_id(body)
-        response = fetch_due_decompositions_response(decomposition_store, tenant_id)
-        reply_traced(state.conn, reply_to, response)
+          tenant_id = extract_decomposition_tenant_id(body)
+          response = fetch_due_decompositions_response(decomposition_store, tenant_id)
+          reply_traced(state.conn, reply_to, response)
+        rescue
+          e -> refuse_raised(msg, state, e)
+        catch
+          kind, reason -> refuse_raised(msg, state, {kind, reason})
+        end
       end
     )
 
@@ -1073,15 +1123,21 @@ defmodule BotArmyGtd.NATS.Consumer do
   def handle_info({:msg, %{topic: "gtd.whats_next", reply_to: reply_to, body: body} = msg}, state)
       when is_binary(reply_to) and reply_to != "" do
     Tracing.with_consumer_span("gtd.whats_next", Map.get(msg, :headers, []), fn ->
-      params = decode_body(body)
+      try do
+        params = decode_body(body)
 
-      response =
-        case WhatsNextHandler.handle_request(params) do
-          {:ok, result} -> Reply.ok(result)
-          {:error, reason} -> Reply.error(inspect(reason), :whats_next_failed)
-        end
+        response =
+          case WhatsNextHandler.handle_request(params) do
+            {:ok, result} -> Reply.ok(result)
+            {:error, reason} -> Reply.error(inspect(reason), :whats_next_failed)
+          end
 
-      reply_traced(state.conn, reply_to, response)
+        reply_traced(state.conn, reply_to, response)
+      rescue
+        e -> refuse_raised(msg, state, e)
+      catch
+        kind, reason -> refuse_raised(msg, state, {kind, reason})
+      end
     end)
 
     {:noreply, state}
@@ -1098,9 +1154,15 @@ defmodule BotArmyGtd.NATS.Consumer do
       )
       when is_binary(reply_to) and reply_to != "" do
     Tracing.with_consumer_span("gtd.graph.series", Map.get(msg, :headers, []), fn ->
-      response = BotArmyGtd.Handlers.GraphHandler.handle_graphs(decode_body(body))
+      try do
+        response = BotArmyGtd.Handlers.GraphHandler.handle_graphs(decode_body(body))
 
-      reply_traced(state.conn, reply_to, response)
+        reply_traced(state.conn, reply_to, response)
+      rescue
+        e -> refuse_raised(msg, state, e)
+      catch
+        kind, reason -> refuse_raised(msg, state, {kind, reason})
+      end
     end)
 
     {:noreply, state}
@@ -1114,11 +1176,17 @@ defmodule BotArmyGtd.NATS.Consumer do
   def handle_info({:msg, %{topic: "gtd.coach.chat", reply_to: reply_to, body: body} = msg}, state)
       when is_binary(reply_to) and reply_to != "" do
     Tracing.with_consumer_span("gtd.coach.chat", Map.get(msg, :headers, []), fn ->
-      params = decode_body(body)
+      try do
+        params = decode_body(body)
 
-      spawn(fn ->
-        BotArmyGtd.Handlers.CoachChatHandler.handle_chat(params, reply_to)
-      end)
+        spawn(fn ->
+          BotArmyGtd.Handlers.CoachChatHandler.handle_chat(params, reply_to)
+        end)
+      rescue
+        e -> refuse_raised(msg, state, e)
+      catch
+        kind, reason -> refuse_raised(msg, state, {kind, reason})
+      end
     end)
 
     {:noreply, state}
@@ -1129,15 +1197,21 @@ defmodule BotArmyGtd.NATS.Consumer do
   def handle_info({:msg, %{topic: "gtd.health", reply_to: reply_to, body: body} = msg}, state)
       when is_binary(reply_to) and reply_to != "" do
     Tracing.with_consumer_span("gtd.health", Map.get(msg, :headers, []), fn ->
-      params = decode_body(body)
+      try do
+        params = decode_body(body)
 
-      response =
-        case HealthHandler.handle_health_check(params) do
-          {:ok, health_data} -> Reply.ok(health_data)
-          {:error, reason} -> Reply.error(inspect(reason), :health_check_failed)
-        end
+        response =
+          case HealthHandler.handle_health_check(params) do
+            {:ok, health_data} -> Reply.ok(health_data)
+            {:error, reason} -> Reply.error(inspect(reason), :health_check_failed)
+          end
 
-      reply_traced(state.conn, reply_to, response)
+        reply_traced(state.conn, reply_to, response)
+      rescue
+        e -> refuse_raised(msg, state, e)
+      catch
+        kind, reason -> refuse_raised(msg, state, {kind, reason})
+      end
     end)
 
     {:noreply, state}
@@ -1153,24 +1227,30 @@ defmodule BotArmyGtd.NATS.Consumer do
       "gtd.para.backfill",
       Map.get(msg, :headers, []),
       fn ->
-        params = decode_body(body)
+        try do
+          params = decode_body(body)
 
-        tenant_id =
-          params["tenant_id"] || Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
+          tenant_id =
+            params["tenant_id"] || Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
 
-        skip_slugs = params["skip_slugs"] || []
-        apply? = params["apply"] == true
+          skip_slugs = params["skip_slugs"] || []
+          apply? = params["apply"] == true
 
-        response =
-          case BotArmyGtd.ParaExporter.backfill_projects(tenant_id,
-                 skip_slugs: skip_slugs,
-                 apply: apply?
-               ) do
-            {:ok, result} -> Reply.ok(result)
-            {:error, reason} -> Reply.error(inspect(reason), :backfill_failed)
-          end
+          response =
+            case BotArmyGtd.ParaExporter.backfill_projects(tenant_id,
+                   skip_slugs: skip_slugs,
+                   apply: apply?
+                 ) do
+              {:ok, result} -> Reply.ok(result)
+              {:error, reason} -> Reply.error(inspect(reason), :backfill_failed)
+            end
 
-        reply_traced(state.conn, reply_to, response)
+          reply_traced(state.conn, reply_to, response)
+        rescue
+          e -> refuse_raised(msg, state, e)
+        catch
+          kind, reason -> refuse_raised(msg, state, {kind, reason})
+        end
       end
     )
 
@@ -1187,24 +1267,30 @@ defmodule BotArmyGtd.NATS.Consumer do
       "gtd.para.cleanup",
       Map.get(msg, :headers, []),
       fn ->
-        params = decode_body(body)
+        try do
+          params = decode_body(body)
 
-        tenant_id =
-          params["tenant_id"] || Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
+          tenant_id =
+            params["tenant_id"] || Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
 
-        existing_archive_slugs = params["existing_archive_slugs"] || []
-        apply? = params["apply"] == true
+          existing_archive_slugs = params["existing_archive_slugs"] || []
+          apply? = params["apply"] == true
 
-        response =
-          case BotArmyGtd.ParaExporter.sweep_stale(tenant_id,
-                 existing_archive_slugs: existing_archive_slugs,
-                 apply: apply?
-               ) do
-            {:ok, result} -> Reply.ok(result)
-            {:error, reason} -> Reply.error(inspect(reason), :cleanup_failed)
-          end
+          response =
+            case BotArmyGtd.ParaExporter.sweep_stale(tenant_id,
+                   existing_archive_slugs: existing_archive_slugs,
+                   apply: apply?
+                 ) do
+              {:ok, result} -> Reply.ok(result)
+              {:error, reason} -> Reply.error(inspect(reason), :cleanup_failed)
+            end
 
-        reply_traced(state.conn, reply_to, response)
+          reply_traced(state.conn, reply_to, response)
+        rescue
+          e -> refuse_raised(msg, state, e)
+        catch
+          kind, reason -> refuse_raised(msg, state, {kind, reason})
+        end
       end
     )
 
@@ -1221,21 +1307,27 @@ defmodule BotArmyGtd.NATS.Consumer do
       "gtd.review.weekly",
       Map.get(msg, :headers, []),
       fn ->
-        params = decode_body(body)
+        try do
+          params = decode_body(body)
 
-        tenant_id =
-          params["tenant_id"] || Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
+          tenant_id =
+            params["tenant_id"] || Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
 
-        window_days = params["window_days"]
-        opts = if window_days, do: [window_days: window_days], else: []
+          window_days = params["window_days"]
+          opts = if window_days, do: [window_days: window_days], else: []
 
-        response =
-          case BotArmyGtd.ReviewEngine.weekly_review(tenant_id, opts) do
-            {:ok, result} -> Reply.ok(result)
-            {:error, reason} -> Reply.error(inspect(reason), :review_failed)
-          end
+          response =
+            case BotArmyGtd.ReviewEngine.weekly_review(tenant_id, opts) do
+              {:ok, result} -> Reply.ok(result)
+              {:error, reason} -> Reply.error(inspect(reason), :review_failed)
+            end
 
-        reply_traced(state.conn, reply_to, response)
+          reply_traced(state.conn, reply_to, response)
+        rescue
+          e -> refuse_raised(msg, state, e)
+        catch
+          kind, reason -> refuse_raised(msg, state, {kind, reason})
+        end
       end
     )
 
@@ -1252,24 +1344,30 @@ defmodule BotArmyGtd.NATS.Consumer do
       "gtd.review.inbox_aging",
       Map.get(msg, :headers, []),
       fn ->
-        params = decode_body(body)
+        try do
+          params = decode_body(body)
 
-        tenant_id =
-          params["tenant_id"] || Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
+          tenant_id =
+            params["tenant_id"] || Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
 
-        threshold = params["threshold_hours"]
-        opts = if threshold, do: [threshold_hours: threshold], else: []
+          threshold = params["threshold_hours"]
+          opts = if threshold, do: [threshold_hours: threshold], else: []
 
-        response =
-          case BotArmyGtd.ReviewEngine.inbox_aging(tenant_id, opts) do
-            {:ok, result} ->
-              Reply.ok(result)
+          response =
+            case BotArmyGtd.ReviewEngine.inbox_aging(tenant_id, opts) do
+              {:ok, result} ->
+                Reply.ok(result)
 
-            {:error, reason} ->
-              Reply.error(inspect(reason), :inbox_aging_failed)
-          end
+              {:error, reason} ->
+                Reply.error(inspect(reason), :inbox_aging_failed)
+            end
 
-        reply_traced(state.conn, reply_to, response)
+          reply_traced(state.conn, reply_to, response)
+        rescue
+          e -> refuse_raised(msg, state, e)
+        catch
+          kind, reason -> refuse_raised(msg, state, {kind, reason})
+        end
       end
     )
 
@@ -1286,21 +1384,27 @@ defmodule BotArmyGtd.NATS.Consumer do
       "gtd.review.coherence",
       Map.get(msg, :headers, []),
       fn ->
-        params = decode_body(body)
+        try do
+          params = decode_body(body)
 
-        tenant_id =
-          params["tenant_id"] || Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
+          tenant_id =
+            params["tenant_id"] || Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
 
-        response =
-          case BotArmyGtd.ReviewEngine.project_coherence(tenant_id) do
-            {:ok, result} ->
-              Reply.ok(result)
+          response =
+            case BotArmyGtd.ReviewEngine.project_coherence(tenant_id) do
+              {:ok, result} ->
+                Reply.ok(result)
 
-            {:error, reason} ->
-              Reply.error(inspect(reason), :coherence_failed)
-          end
+              {:error, reason} ->
+                Reply.error(inspect(reason), :coherence_failed)
+            end
 
-        reply_traced(state.conn, reply_to, response)
+          reply_traced(state.conn, reply_to, response)
+        rescue
+          e -> refuse_raised(msg, state, e)
+        catch
+          kind, reason -> refuse_raised(msg, state, {kind, reason})
+        end
       end
     )
 
@@ -1317,20 +1421,26 @@ defmodule BotArmyGtd.NATS.Consumer do
       "gtd.work.weekly",
       Map.get(msg, :headers, []),
       fn ->
-        params = decode_body(body)
+        try do
+          params = decode_body(body)
 
-        tenant_id =
-          params["tenant_id"] || Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
+          tenant_id =
+            params["tenant_id"] || Application.get_env(:bot_army_gtd, :default_tenant_id, "default")
 
-        opts = if params["weeks"], do: [weeks: params["weeks"]], else: []
+          opts = if params["weeks"], do: [weeks: params["weeks"]], else: []
 
-        response =
-          case BotArmyGtd.WorkPulse.weekly(tenant_id, opts) do
-            {:ok, result} -> Reply.ok(result)
-            {:error, reason} -> Reply.error(inspect(reason), :work_pulse_failed)
-          end
+          response =
+            case BotArmyGtd.WorkPulse.weekly(tenant_id, opts) do
+              {:ok, result} -> Reply.ok(result)
+              {:error, reason} -> Reply.error(inspect(reason), :work_pulse_failed)
+            end
 
-        reply_traced(state.conn, reply_to, response)
+          reply_traced(state.conn, reply_to, response)
+        rescue
+          e -> refuse_raised(msg, state, e)
+        catch
+          kind, reason -> refuse_raised(msg, state, {kind, reason})
+        end
       end
     )
 
@@ -1434,11 +1544,18 @@ defmodule BotArmyGtd.NATS.Consumer do
     topic = msg.topic
     reply_to = Map.get(msg, :reply_to)
 
-    Tracing.with_consumer_span(topic, Map.get(msg, :headers, []), fn ->
-      dispatch_message(msg, topic, reply_to, state)
-    end)
+    new_state =
+      Tracing.with_consumer_span(topic, Map.get(msg, :headers, []), fn ->
+        try do
+          dispatch_message(msg, topic, reply_to, state)
+        rescue
+          e -> refuse_raised(msg, state, e)
+        catch
+          kind, reason -> refuse_raised(msg, state, {kind, reason})
+        end
+      end)
 
-    {:noreply, state}
+    {:noreply, new_state}
   end
 
   # Read by the guard below, so it must be defined above it: an attribute is expanded where the
@@ -1989,6 +2106,15 @@ defmodule BotArmyGtd.NATS.Consumer do
           )
       end
     end)
+  end
+
+  defp refuse_raised(msg, state, exception) do
+    Logger.error("[NATS] Consumer raised exception on #{msg.topic}: #{inspect(exception)}")
+
+    if msg.reply_to do
+      response = Reply.error("the door is alive, the handler was not: #{inspect(exception)}", :handler_raised)
+      reply_traced(state.conn, msg.reply_to, response)
+    end
   end
 
   defp reply_traced(conn, reply_to, body) do

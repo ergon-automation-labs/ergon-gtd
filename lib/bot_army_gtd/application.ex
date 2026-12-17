@@ -194,6 +194,7 @@ defmodule BotArmyGtd.Application do
            # answered `healthy` for fourteen minutes while every lease renewal was
            # rejected and no subject was served.
            lease_service: "gtd",
+           health_check: BotArmyGtd.Health,
            # Shut until `BotArmyGtd.Health` says this node serves. A standby that answers
            # reports `healthy` from a database it never reads, and every probe then gets
            # two replies with no way to tell which node spoke.
