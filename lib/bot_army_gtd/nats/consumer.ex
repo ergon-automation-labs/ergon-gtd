@@ -2155,10 +2155,16 @@ defmodule BotArmyGtd.NATS.Consumer do
     state
   end
 
+  # Every request this consumer answers goes out here, so this is the one place a reply
+  # can be held to the size the broker will accept. Measured 2026-12-17: a door answered
+  # with a frame over `max_payload`, NATS closed the whole connection with
+  # `-ERR 'Maximum Payload Violation'`, and every in-flight request died with it — roughly
+  # every 30 minutes. `Connection.reply/4` refuses such a frame and answers the caller
+  # with `payload_too_large` instead, naming the byte count and the budget.
   defp reply_traced(conn, reply_to, body) do
     if conn do
       headers = Tracing.inject_trace_context([])
-      Gnat.pub(conn, reply_to, body, headers: headers)
+      Connection.reply(conn, reply_to, body, headers: headers)
     end
   end
 
