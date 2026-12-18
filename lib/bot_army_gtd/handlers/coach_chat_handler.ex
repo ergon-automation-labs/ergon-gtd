@@ -303,7 +303,9 @@ defmodule BotArmyGtd.Handlers.CoachChatHandler do
 
   defp reply(reply_to, encoded) do
     case GenServer.call(BotArmyLibraryRuntime.NATS.Connection, :get_connection, 5_000) do
-      {:ok, conn} -> Gnat.pub(conn, reply_to, encoded)
+      # A coach answer can be long, so it takes the guarded door: an oversized reply is
+      # refused and the caller is told why, rather than closing the bot's NATS link.
+      {:ok, conn} -> BotArmyLibraryRuntime.NATS.Connection.reply(conn, reply_to, encoded)
       {:error, reason} -> Logger.warning("[GTD coach chat] Failed to reply: #{inspect(reason)}")
     end
   end
