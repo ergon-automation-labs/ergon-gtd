@@ -23,11 +23,19 @@ if config_env() != :test do
   nats_host = System.get_env("NATS_HOST", "localhost")
   nats_port = String.to_integer(System.get_env("NATS_PORT", "4223"))
 
+  # The ping interval is a death window, not a heartbeat nicety: gnat sends a
+  # PING and stops the whole connection if the next check one interval later
+  # still has no PONG. At 5000ms any five-second stall in the socket process
+  # tears down the link and every in-flight request with it. Measured
+  # 2026-12-17 in /var/log/bot_army/gtd_bot.log: 94 "no PONG back within
+  # 5000ms" lines (31 distinct events) against 99 payload violations, the two
+  # classes never within 60s of each other. These are the library defaults; the
+  # 5s/3/100 values were a local override with no rationale behind it.
   config :bot_army_library_runtime, :nats,
     servers: [{nats_host, nats_port}],
-    ping_interval: 5000,
-    max_reconnect_attempts: 3,
-    reconnect_delay_ms: 100
+    ping_interval: 30_000,
+    max_reconnect_attempts: 10,
+    reconnect_delay_ms: 1000
 end
 
 # Guard against accidental test fixture/event pollution by default.
