@@ -92,7 +92,7 @@ defmodule BotArmyGtd.Health do
 
   @doc "The list of subjects this bot serves, given its role."
   def advertised_subjects(is_leader) do
-    BotArmyGtd.NATS.Consumer.served_subjects(is_leader)
+    BotArmyGtd.NATS.Consumer.served_descriptions(is_leader)
     |> Enum.filter(&(&1.type == :request_reply))
   end
 

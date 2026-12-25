@@ -165,8 +165,10 @@ defmodule BotArmyGtd.TaskStore do
 
     prioritized =
       Enum.sort_by(tasks, fn task ->
-        # Tasks from at-risk goals sort first (false < true when sorted ascending)
-        not Enum.any?(at_risk_goals, &(&1 == task["project_id"]))
+        # Set-aside tasks sort last, then tasks from at-risk goals sort first
+        # (false < true when sorted ascending)
+        {task["status"] in BotArmyGtd.Schemas.Task.set_aside_statuses(),
+         not Enum.any?(at_risk_goals, &(&1 == task["project_id"]))}
       end)
 
     {:ok, prioritized}
@@ -219,11 +221,11 @@ defmodule BotArmyGtd.TaskStore do
   @max_load_retries 8
 
   def handle_info({:load_tasks, retry_count}, _state) do
-    # Load active/inbox tasks from database into GenServer state
+    # Load open tasks from database into GenServer state
     # Retries with exponential backoff if initial load is insufficient
     case attempt_load_tasks() do
       {:ok, task_map, count} ->
-        Logger.info("TaskStore loaded #{count} active/inbox tasks from database")
+        Logger.info("TaskStore loaded #{count} open tasks from database")
         {:noreply, task_map}
 
       {:insufficient, count, next_delay} ->
@@ -311,11 +313,16 @@ defmodule BotArmyGtd.TaskStore do
     end
   end
 
+  @doc false
+  def open_tasks_query do
+    statuses = BotArmyGtd.Schemas.Task.open_statuses()
+    from(t in BotArmyGtd.Schemas.Task, where: t.status in ^statuses)
+  end
+
   defp get_loaded_tasks do
     try do
       tasks =
-        BotArmyGtd.Schemas.Task
-        |> where([t], t.status in ["active", "inbox"])
+        open_tasks_query()
         |> BotArmyGtd.Repo.all()
 
       # Repo.all() now returns raw lists (not tuples) from CircuitBreakerRepo
@@ -586,12 +593,11 @@ defmodule BotArmyGtd.TaskStore do
       if map_size(state) == 0 do
         try do
           result =
-            BotArmyGtd.Schemas.Task
-            |> where([t], t.status in ["active", "inbox"])
+            open_tasks_query()
             |> BotArmyGtd.Repo.all()
 
           # Repo.all() now returns raw lists (not tuples) from CircuitBreakerRepo
-          Logger.info("TaskStore recovered #{length(result)} active/inbox tasks from database")
+          Logger.info("TaskStore recovered #{length(result)} open tasks from database")
 
           Enum.reduce(result, %{}, fn task, acc ->
             Map.put(acc, task.id |> to_string(), schema_to_map(task))
@@ -626,12 +632,11 @@ defmodule BotArmyGtd.TaskStore do
       if map_size(state) == 0 do
         try do
           result =
-            BotArmyGtd.Schemas.Task
-            |> where([t], t.status in ["active", "inbox"])
+            open_tasks_query()
             |> BotArmyGtd.Repo.all()
 
           # Repo.all() now returns raw lists (not tuples) from CircuitBreakerRepo
-          Logger.info("TaskStore recovered #{length(result)} active/inbox tasks from database")
+          Logger.info("TaskStore recovered #{length(result)} open tasks from database")
 
           Enum.reduce(result, %{}, fn task, acc ->
             Map.put(acc, task.id |> to_string(), schema_to_map(task))
@@ -672,13 +677,10 @@ defmodule BotArmyGtd.TaskStore do
       if map_size(state) == 0 do
         try do
           result =
-            BotArmyGtd.Schemas.Task
-            |> where([t], t.status in ["active", "inbox"])
+            open_tasks_query()
             |> BotArmyGtd.Repo.all()
 
-          Logger.info(
-            "TaskStore recovered #{length(result)} active/inbox tasks from database for search"
-          )
+          Logger.info("TaskStore recovered #{length(result)} open tasks from database for search")
 
           Enum.reduce(result, %{}, fn task, acc ->
             Map.put(acc, task.id |> to_string(), schema_to_map(task))

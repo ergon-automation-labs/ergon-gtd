@@ -14,6 +14,14 @@ defmodule BotArmyGtd.Schemas.Task do
   # `clear_completed_at_when_open/1`.
   @open_statuses ~w(inbox next_action active claimed waiting_for someday_maybe reference)
 
+  @set_aside_statuses ~w(someday_maybe waiting_for reference)
+
+  @doc "The statuses that mean \"not finished\"."
+  def open_statuses, do: @open_statuses
+
+  @doc "Open, but not something to do now."
+  def set_aside_statuses, do: @set_aside_statuses
+
   schema "tasks" do
     field(:title, :string)
     field(:description, :string)

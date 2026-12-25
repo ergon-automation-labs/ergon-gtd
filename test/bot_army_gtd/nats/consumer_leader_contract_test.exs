@@ -66,6 +66,21 @@ defmodule BotArmyGtd.NATS.ConsumerLeaderContractTest do
     assert length(to_add) == 53
   end
 
+  test "both ways of becoming leader subscribe to the same plain names" do
+    promoted = Consumer.subjects_to_subscribe(true, [])
+
+    assert promoted == Consumer.served_for_role(:primary, [])
+    assert Enum.all?(promoted, &is_binary/1)
+  end
+
+  test "the health door still registers descriptions, not names" do
+    doors = BotArmyGtd.Health.advertised_subjects(true)
+
+    assert length(doors) > 20
+    assert Enum.all?(doors, &match?(%{subject: _, type: :request_reply}, &1))
+    assert BotArmyGtd.Health.advertised_subjects(false) == []
+  end
+
   test "a standby subscribes to nothing, so promotion only ever adds" do
     assert Consumer.subjects_to_subscribe(false, []) == []
   end

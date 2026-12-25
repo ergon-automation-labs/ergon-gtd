@@ -407,9 +407,7 @@ defmodule BotArmyGtd.NATS.Consumer do
   to gtd's database or answers a read from it, and the standby's database is not
   the leader's.
   """
-  def served_subjects(true) do
-    Enum.filter(@subjects, fn sub -> sub.subject in @gtd_subjects end)
-  end
+  def served_subjects(true), do: @gtd_subjects
 
   def served_subjects(false), do: @standby_subjects
 
@@ -429,8 +427,13 @@ defmodule BotArmyGtd.NATS.Consumer do
 
   @doc "Subjects to subscribe on promotion: served now minus what we already hold."
   def subjects_to_subscribe(is_leader?, already_subscribed) do
+    Enum.reject(served_subjects(is_leader?), &(&1 in already_subscribed))
+  end
+
+  @doc "The registry's description of each subject served in this role."
+  def served_descriptions(is_leader?) do
     served = served_subjects(is_leader?)
-    Enum.filter(served, fn sub -> sub.subject not in already_subscribed end)
+    Enum.filter(@subjects, &(&1.subject in served))
   end
 
   @doc "Subscriptions to drop on demotion: all of them; nothing on promotion."
