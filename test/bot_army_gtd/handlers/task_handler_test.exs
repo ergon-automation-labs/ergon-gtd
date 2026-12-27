@@ -405,7 +405,8 @@ defmodule BotArmyGtd.Handlers.TaskHandlerTest do
         assert subject == "bridge.nexus.intelligence.verify"
         assert payload["action"] == "gtd.task.delete"
         assert payload["payload"]["task_id"] == "task-to-delete"
-        assert opts[:timeout_ms] == 3_000
+        # 45s exceeds the gate's measured 28.5s leaf (2026-12-27T14:08:57Z).
+        assert opts[:timeout_ms] == 45_000
 
         {:ok,
          %{

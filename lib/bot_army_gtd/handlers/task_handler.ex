@@ -541,14 +541,20 @@ defmodule BotArmyGtd.Handlers.TaskHandler do
       "session_id" => Map.get(message, "session_id", "non-task-probe")
     }
 
-    # The budget is deliberately shorter than the caller's. A delete request waits
-    # ~5s (measured 2026-12-27: one attempt every 5.005s), while this call used to
-    # allow 10s -- so the caller always gave up first, retried, and stacked a second
-    # in-flight verification on a gate that was already saturated. A slow dependency
-    # became a cascade. The gate's own downstream deadline (8s, seen in
-    # intelligence_bot.log) is the real fault; this number only stops it spreading.
+    # The budget must exceed the leaf, not the caller. Measured 07:08:57Z on
+    # 0.9.53: `bridge.nexus.intelligence.verify` answered correctly after **28.5s**
+    # (rtt 28.457s, verdict "approve", confidence 1.0) -- it is slow, not down. Three
+    # nested deadlines were each shorter than that work: this call allowed 10s, and
+    # callers built on `nats request` give up at 5s. So every layer abandoned the
+    # question before the layer below answered it, retried, and multiplied the load
+    # that made the leaf slow in the first place.
+    #
+    # 45s is 1.6x the worst measured answer. It is a deliberately long wait: a
+    # deletion is rare, and removing a person's task is worth more than a minute of
+    # a consumer's time. Machine-written rows never reach here (see
+    # `verify_deletion_intent/4`), so the cost is paid only where it buys something.
     case intelligence_request("bridge.nexus.intelligence.verify", verify_payload,
-           timeout_ms: 3_000
+           timeout_ms: 45_000
          ) do
       {:ok, %{"ok" => true, "data" => %{"verified" => true}}} ->
         :ok
