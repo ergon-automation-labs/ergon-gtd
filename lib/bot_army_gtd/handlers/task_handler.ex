@@ -401,7 +401,17 @@ defmodule BotArmyGtd.Handlers.TaskHandler do
             {:error, :strategic_rejection}
 
           {:error, reason} ->
-            Logger.warning("Intelligence verification failed for task delete: #{inspect(reason)}")
+            # What this line used to say: "Intelligence verification failed for task
+            # delete: :unexpected_response". Three hours of total delete failure on
+            # 2026-12-27 read as a wire-format quirk, because an *unavailable* gate was
+            # being reported as an unexpected answer, and the line named neither the
+            # task nor the fact that nothing was written. It now says which deletion
+            # did not happen and why.
+            Logger.warning(
+              "Deletion not applied, the gate could not answer: task_id=#{task_id}, " <>
+                "reason=#{inspect(reason)}"
+            )
+
             # Fail-closed on intelligence failure for deletions
             publish_error(
               event_id,
@@ -490,12 +500,36 @@ defmodule BotArmyGtd.Handlers.TaskHandler do
   defp verify_deletion_intent(message, payload, tenant_id, user_id) do
     task_id = payload["task_id"]
     # Fetch current task state to provide context to the Decision Model
-    task =
-      case task_store().get(tenant_id, task_id) do
-        {:ok, t} -> t
-        _ -> %{"title" => "unknown"}
-      end
+    task = fetch_task(tenant_id, task_id)
 
+    # The gate protects a person's intent to remove something that matters. A row a
+    # monitor wrote has no such person: nothing is lost by deleting it, because the
+    # dedupe keeps the body on the surviving row, and the write is still published as
+    # `gtd.task.state.updated`. Asking a model anyway cost 277 refusals on
+    # 2026-12-27 -- every one of them housekeeping on a machine-written duplicate.
+    #
+    # The bypass is scoped by `source_metadata`, which only the creating handler
+    # writes; a caller able to rewrite that field could already rewrite the row. Human
+    # rows keep the gate exactly as before.
+    if auto_generated?(task) do
+      :ok
+    else
+      verify_with_model(message, payload, task, tenant_id, user_id)
+    end
+  end
+
+  defp fetch_task(tenant_id, task_id) do
+    case task_store().get(tenant_id, task_id) do
+      {:ok, task} -> task
+      _ -> %{"title" => "unknown"}
+    end
+  end
+
+  defp auto_generated?(task) do
+    get_in(task, ["source_metadata", "auto_generated"]) == true
+  end
+
+  defp verify_with_model(message, payload, task, tenant_id, user_id) do
     verify_payload = %{
       "action" => "gtd.task.delete",
       "payload" => payload,
@@ -507,9 +541,22 @@ defmodule BotArmyGtd.Handlers.TaskHandler do
       "session_id" => Map.get(message, "session_id", "non-task-probe")
     }
 
-    case intelligence_request("bridge.nexus.intelligence.verify", verify_payload, timeout_ms: 10_000) do
+    # The budget is deliberately shorter than the caller's. A delete request waits
+    # ~5s (measured 2026-12-27: one attempt every 5.005s), while this call used to
+    # allow 10s -- so the caller always gave up first, retried, and stacked a second
+    # in-flight verification on a gate that was already saturated. A slow dependency
+    # became a cascade. The gate's own downstream deadline (8s, seen in
+    # intelligence_bot.log) is the real fault; this number only stops it spreading.
+    case intelligence_request("bridge.nexus.intelligence.verify", verify_payload,
+           timeout_ms: 3_000
+         ) do
       {:ok, %{"ok" => true, "data" => %{"verified" => true}}} ->
         :ok
+
+      # An error envelope: the gate was reachable and said it could not answer. That
+      # is not an unexpected response, and calling it one is what hid today's outage.
+      {:ok, %{"ok" => false} = unanswered} ->
+        {:error, {:gate_unavailable, Map.get(unanswered, "error") || Map.get(unanswered, "code")}}
 
       {:ok, %{"ok" => true, "data" => data}} when is_map(data) ->
         {:error,

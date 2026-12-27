@@ -105,7 +105,7 @@ defmodule BotArmyGtd.Handlers.ClaudeHandler do
     parent_task_id = payload["parent_task_id"]
     labels = payload["labels"] || []
 
-    case find_existing_auto_task(tenant_id, title, description) do
+    case find_existing_auto_task(tenant_id, title) do
       {:ok, existing_task} ->
         source_metadata =
           existing_task
@@ -113,15 +113,23 @@ defmodule BotArmyGtd.Handlers.ClaudeHandler do
           |> Map.put("triggered_by_event_id", event_id)
           |> Map.put("auto_generated", true)
 
+        {refreshed_description, count} =
+          apply_recurrence(
+            existing_task["description"],
+            description,
+            DateTime.utc_now() |> DateTime.to_iso8601()
+          )
+
         update_payload = %{
           "source_metadata" => source_metadata,
-          "labels" => labels
+          "labels" => labels,
+          "description" => refreshed_description
         }
 
         case task_store().update(existing_task["id"], update_payload) do
           {:ok, updated_task} ->
             Logger.info(
-              "Claude task reused: task_id=#{updated_task["id"]}, event_id=#{event_id}, auto_generated=true"
+              "Claude task reused: task_id=#{updated_task["id"]}, event_id=#{event_id}, n=#{count}, auto_generated=true"
             )
 
             publish_event("gtd.task.updated", updated_task, event_id, tenant_id, user_id)
@@ -167,12 +175,12 @@ defmodule BotArmyGtd.Handlers.ClaudeHandler do
     end
   end
 
-  defp find_existing_auto_task(tenant_id, title, description) do
+  defp find_existing_auto_task(tenant_id, title) do
     filters = %{"status" => ["active", "inbox", "pending", "claimed"]}
 
     case task_store().list(tenant_id, filters) do
       {:ok, tasks} ->
-        case Enum.find(tasks, &matches_claude_task?(&1, title, description)) do
+        case Enum.find(tasks, &matches_claude_task?(&1, title)) do
           nil -> :not_found
           match -> {:ok, match}
         end
@@ -182,11 +190,57 @@ defmodule BotArmyGtd.Handlers.ClaudeHandler do
     end
   end
 
-  defp matches_claude_task?(task, title, description) do
+  # The title is the monitor's own label for a condition, and the description is
+  # the payload it found this run. Matching on the whole description meant a
+  # monitor whose finding changes every run — a new timestamp, a different item —
+  # created a sibling row on every run: 37 open rows sharing one title were
+  # measured on 2026-12-27, each differing only by the timestamps inside it.
+  #
+  # Digits are payload too, not identity. The same monitor emits "There are 3 GTD
+  # inbox items older than 24 hours" and "There are 4 …", so a title match alone
+  # still forked a new row whenever the count moved — 104 rows carrying "3"
+  # existed beside one row each for 4, 5, 6, 7, 9 and 10. The key collapses digits
+  # so one condition stays one row.
+  #
+  # Both rules are scoped to auto-generated Claude rows, so a task a person wrote
+  # is never merged into a monitor's row, whatever it is called.
+  defp matches_claude_task?(task, title) do
     task["source"] == "claude" and
-      task["title"] == title and
-      (task["description"] || "") == (description || "") and
-      (task["source_metadata"] || %{})["auto_generated"] == true
+      (task["source_metadata"] || %{})["auto_generated"] == true and
+      task_key(task["title"]) == task_key(title)
+  end
+
+  defp task_key(title) do
+    title |> to_string() |> String.replace(~r/\d+/, "N") |> String.trim()
+  end
+
+  # Shared format with the SRE incident coordinator, under a separate marker so a
+  # GTD reader never mistakes a monitor sighting for a log incident. `n` counts
+  # sightings including the run that created the row.
+  #
+  # Unlike an incident, where the body describes the class and stays put, a
+  # monitor's body *is* the finding: it names the items that match right now. So
+  # the block moves to the top and the body is replaced, not preserved — a row
+  # that kept its first payload would show 2026-11-16 forever while the condition
+  # it reports changed underneath it.
+  @recurrence_marker "<!-- gtd:recurrence"
+
+  defp apply_recurrence(existing_description, fresh_description, at) do
+    {previous, _stale_body} = strip_recurrence(existing_description || "")
+    count = previous + 1
+    {"#{@recurrence_marker} n=#{count} last=#{at} -->\n\n" <> (fresh_description || ""), count}
+  end
+
+  defp strip_recurrence(description) do
+    trimmed = String.trim_leading(description)
+
+    with true <- String.starts_with?(trimmed, @recurrence_marker),
+         [_head, rest] <- String.split(trimmed, "-->", parts: 2),
+         [_, digits] <- Regex.run(~r/n=(\d+)/, trimmed) do
+      {String.to_integer(digits), String.trim_leading(rest)}
+    else
+      _ -> {1, trimmed}
+    end
   end
 
   defp process_operation_success(payload, event_id, tenant_id, user_id) do

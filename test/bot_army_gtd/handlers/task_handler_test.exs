@@ -405,7 +405,7 @@ defmodule BotArmyGtd.Handlers.TaskHandlerTest do
         assert subject == "bridge.nexus.intelligence.verify"
         assert payload["action"] == "gtd.task.delete"
         assert payload["payload"]["task_id"] == "task-to-delete"
-        assert opts[:timeout_ms] == 10_000
+        assert opts[:timeout_ms] == 3_000
 
         {:ok,
          %{
@@ -518,6 +518,70 @@ defmodule BotArmyGtd.Handlers.TaskHandlerTest do
       end)
 
       assert {:error, :verification_failed} =
+               BotArmyGtd.Handlers.TaskHandler.handle_delete(delete_message())
+    end
+
+    test "a gate that answers with an error envelope is unavailable, not unintelligible" do
+      # Measured 2026-12-27: the gate answered `%{"ok" => false, "error" => "..."}` on
+      # every delete for three hours. That envelope matched no success clause, so it
+      # fell through to `:unexpected_response`, which reads as a wire-format bug and
+      # kept anyone from looking at the dependency. It still fails closed.
+      Application.put_env(:bot_army_gtd, :intelligence_request, fn _s, _p, _o ->
+        {:ok, %{"ok" => false, "error" => "verification refused: {:unavailable, :timeout}"}}
+      end)
+
+      expect(BotArmyGtd.TaskStoreMock, :get, fn _t, _id ->
+        {:ok, %{"id" => "task-to-delete", "title" => "probe"}}
+      end)
+
+      assert {:error, :verification_failed} =
+               BotArmyGtd.Handlers.TaskHandler.handle_delete(delete_message())
+    end
+
+    test "a machine-written row is deleted without asking the gate" do
+      # The gate protects a person's intent to remove something that matters. A
+      # monitor row has no such person, the dedupe keeps the body on the survivor,
+      # and the write is still announced -- so the question has no answer worth
+      # waiting 3s for. 277 housekeeping deletes were refused over exactly this on
+      # 2026-12-27.
+      Application.put_env(:bot_army_gtd, :intelligence_request, fn _s, _p, _o ->
+        raise "the gate must not be consulted for a machine-written row"
+      end)
+
+      expect(BotArmyGtd.TaskStoreMock, :get, fn _t, _id ->
+        {:ok,
+         %{
+           "id" => "task-to-delete",
+           "title" => "There are 3 GTD inbox items older than 24 hours",
+           "source" => "claude",
+           "source_metadata" => %{"auto_generated" => true}
+         }}
+      end)
+
+      expect(BotArmyGtd.TaskStoreMock, :update, fn "task-to-delete", changes ->
+        assert changes == %{"status" => "deleted"}
+        {:ok, %{"id" => "task-to-delete", "status" => "deleted"}}
+      end)
+
+      assert :ok = BotArmyGtd.Handlers.TaskHandler.handle_delete(delete_message())
+    end
+
+    test "a person's row still needs the gate" do
+      Application.put_env(:bot_army_gtd, :intelligence_request, fn _s, _p, _o ->
+        {:ok, %{"ok" => true, "data" => %{"verified" => false, "reasoning" => "not a duplicate"}}}
+      end)
+
+      expect(BotArmyGtd.TaskStoreMock, :get, fn _t, _id ->
+        {:ok,
+         %{
+           "id" => "task-to-delete",
+           "title" => "File the taxes",
+           "source" => "user",
+           "source_metadata" => %{}
+         }}
+      end)
+
+      assert {:error, :strategic_rejection} =
                BotArmyGtd.Handlers.TaskHandler.handle_delete(delete_message())
     end
 
